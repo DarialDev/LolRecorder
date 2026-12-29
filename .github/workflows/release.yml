@@ -19,6 +19,13 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "The tag is $env:GITHUB_REF_NAME but the version is $version" }
+      - name: Take the notes of this version from the changelog
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $text = Get-Content -Raw -Encoding utf8 CHANGELOG.md
+          if ($text -notmatch "(?ms)^## $([regex]::Escape($version))\r?\n(.+?)(?=^## |\z)") { throw "CHANGELOG.md says nothing about $version" }
+          Set-Content -Encoding utf8 notes.md $Matches[1].Trim()
       - name: Test
         run: cargo test --workspace --locked
       - name: Build the installer
@@ -29,4 +36,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME target/installer/LolRecorder-Setup.exe --verify-tag --generate-notes --title "LolRecorder $env:GITHUB_REF_NAME"
+        run: gh release create $env:GITHUB_REF_NAME target/installer/LolRecorder-Setup.exe --verify-tag --notes-file notes.md --title "LolRecorder $env:GITHUB_REF_NAME"

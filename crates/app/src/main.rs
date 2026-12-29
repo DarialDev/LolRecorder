@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! LolRecorder: records League of Legends games and plays them back.
 
+mod changelog;
 mod config;
 mod events;
 mod gfx;
@@ -8,14 +9,16 @@ mod http;
 mod library;
 mod player;
 mod recorder;
+mod startup;
 mod storage;
+mod tray;
 mod ui;
 mod update;
 
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::*;
@@ -43,6 +46,13 @@ pub const WM_PLAYER: u32 = WM_APP;
 pub const WM_WAKE: u32 = WM_APP + 1;
 pub const WM_RECORDER: u32 = WM_APP + 2;
 pub const WM_UPDATE: u32 = WM_APP + 3;
+/// Really quit. The installer posts it too, by number: do not change it.
+pub const WM_LEAVE: u32 = WM_APP + 4;
+/// Another copy was opened.
+pub const WM_SHOW: u32 = WM_APP + 5;
+/// League of Legends was opened.
+pub const WM_CLIENT: u32 = WM_APP + 6;
+pub const WM_TRAY: u32 = WM_APP + 7;
 const CLOCK_TIMER: usize = 1;
 const MOVE_TIMER: usize = 2;
 
@@ -66,6 +76,8 @@ thread_local! {
     static RESTORE: RefCell<WINDOWPLACEMENT> = RefCell::new(WINDOWPLACEMENT::default());
 }
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+/// Sent by the taskbar when it starts again and has lost our icon.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn main() {
     if let Err(e) = run() {
@@ -78,19 +90,21 @@ fn run() -> Result<()> {
     unsafe {
         // A second copy would record every game twice. One that watches
         // another program (see `recorder::game`) can run alongside.
-        let title = match std::env::var_os("LOLREC_GAME") {
-            Some(_) => "LolRecorder (prueba)",
-            None => "LolRecorder",
+        let title = match recorder::testing() {
+            true => "LolRecorder (prueba)",
+            false => "LolRecorder",
         };
+        let background = std::env::args().any(|a| a == startup::BACKGROUND);
         let _mutex = CreateMutexW(
             None,
             false,
             &HSTRING::from(format!("{title}.SingleInstance")),
         )?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(other) = FindWindowW(w!("LolRecorder"), &HSTRING::from(title)) {
-                _ = ShowWindow(other, SW_RESTORE);
-                _ = SetForegroundWindow(other);
+            if !background && let Ok(other) = FindWindowW(w!("LolRecorder"), &HSTRING::from(title))
+            {
+                _ = AllowSetForegroundWindow(ASFW_ANY);
+                Hwnd(other).post(WM_SHOW);
             }
             return Ok(());
         }
@@ -107,15 +121,20 @@ fn run() -> Result<()> {
         // earlier with Ascent and any folder given as argument join the list.
         let mut folders = vec![videos.join("LolRecorder"), videos.join("Ascent")];
         for extra in std::env::args_os().skip(1).map(PathBuf::from) {
-            if !folders.contains(&extra) {
+            if extra.as_os_str() != startup::BACKGROUND && !folders.contains(&extra) {
                 folders.push(extra);
             }
         }
         let hwnd = create_window(title)?;
-        let app = App::new(hwnd, GetDpiForWindow(hwnd) as f32 / 96.0, folders)?;
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let app = App::new(hwnd, scale, folders, background)?;
         APP.set(Some(app));
         SetTimer(Some(hwnd), CLOCK_TIMER, 1000, None);
-        _ = ShowWindow(hwnd, SW_SHOW);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
+        tray::add(hwnd);
+        if !background {
+            _ = ShowWindow(hwnd, SW_SHOW);
+        }
 
         let result = message_loop(hwnd);
         // Finishes a recording in progress before exiting.
@@ -140,7 +159,7 @@ unsafe fn message_loop(hwnd: HWND) -> Result<()> {
             if !drawn {
                 // Short waits last up to 16 ms with Windows' default timer, enough
                 // to show video frames late, so follow the display instead.
-                let visible = polling && !IsIconic(hwnd).as_bool();
+                let visible = polling && on_screen(hwnd);
                 if visible && DwmFlush().is_ok() {
                     continue;
                 }
@@ -151,11 +170,15 @@ unsafe fn message_loop(hwnd: HWND) -> Result<()> {
     }
 }
 
+fn on_screen(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
 /// Advances playback and redraws if needed: (drew something, wants polling).
 fn step(app: &mut App) -> Result<(bool, bool)> {
     let polling = app.tick()?;
     // Nothing paces drawing while minimised; restoring repaints.
-    let draw = app.dirty && !unsafe { IsIconic(app.gfx.hwnd) }.as_bool();
+    let draw = app.dirty && on_screen(app.gfx.hwnd);
     if draw {
         app.draw()?;
     }
@@ -428,13 +451,68 @@ unsafe extern "system" fn window_proc(
                 }
                 return LRESULT(0);
             }
+            WM_CLOSE if with_app(|app| app.stays()).unwrap_or(false) => {
+                if FULLSCREEN.load(Relaxed) {
+                    toggle_fullscreen(hwnd);
+                }
+                _ = ShowWindow(hwnd, SW_HIDE);
+                if with_app(|app| app.hide()).unwrap_or(false) {
+                    tray::explain(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_LEAVE => {
+                _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            WM_SHOW => {
+                show(hwnd);
+                return LRESULT(0);
+            }
+            WM_CLIENT => {
+                // Without taking the keyboard away from the client.
+                if !IsWindowVisible(hwnd).as_bool() {
+                    with_app(|app| app.show());
+                    _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                return LRESULT(0);
+            }
+            WM_TRAY => {
+                let auto = with_app(|app| app.auto()).unwrap_or(true);
+                match tray::choice(hwnd, wparam, lparam, auto) {
+                    Some(tray::Choice::Open) => show(hwnd),
+                    Some(tray::Choice::Auto) => _ = with_app(|app| app.toggle_auto()),
+                    Some(tray::Choice::Quit) => _ = DestroyWindow(hwnd),
+                    None => {}
+                }
+                return LRESULT(0);
+            }
+            // Windows is shutting down: completes a recording in progress.
+            WM_ENDSESSION if wparam.0 != 0 => {
+                drop(APP.with(|cell| cell.try_borrow_mut().ok()?.take()));
+                return LRESULT(0);
+            }
+            _ if msg == TASKBAR_CREATED.load(Relaxed) && msg != 0 => tray::add(hwnd),
             WM_DESTROY => {
+                tray::remove(hwnd);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn show(hwnd: HWND) {
+    unsafe {
+        with_app(|app| app.show());
+        let how = match IsIconic(hwnd).as_bool() {
+            true => SW_RESTORE,
+            false => SW_SHOW,
+        };
+        _ = ShowWindow(hwnd, how);
+        _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -454,7 +532,7 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             Command::Fullscreen => toggle_fullscreen(hwnd),
             Command::Install => {
                 if with_app(|app| app.install()).unwrap_or(false) {
-                    execute(hwnd, Command::Close);
+                    Hwnd(hwnd).post(WM_LEAVE);
                 }
             }
             Command::Reveal => {

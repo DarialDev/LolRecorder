@@ -202,7 +202,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lolrec-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "lolrec-engine",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "lolrec-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "lolrec-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "windows",

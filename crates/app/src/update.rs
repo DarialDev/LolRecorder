@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
+use crate::changelog::points;
 use crate::config::data_folder;
 use crate::http::{Client, Server, Status};
 use crate::{Hwnd, WM_UPDATE};
@@ -19,11 +20,11 @@ const SETUP: &str = "LolRecorder-Setup.exe";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Version(u32, u32, u32);
+pub struct Version(u32, u32, u32);
 
 impl Version {
     /// Only plain versions, such as `1.2.3` or `v1.2.3`.
-    fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         let mut parts = text.strip_prefix('v').unwrap_or(text).split('.');
         let mut next = || parts.next()?.parse().ok();
         let version = Self(next()?, next()?, next()?);
@@ -45,6 +46,8 @@ struct Release {
     size: usize,
     /// In lowercase hexadecimal.
     sha256: String,
+    /// What it brings, point by point.
+    notes: Vec<String>,
 }
 
 impl Release {
@@ -73,6 +76,7 @@ impl Release {
             path: path.to_owned(),
             size: asset["size"].as_u64().context("no size")? as usize,
             sha256: sha256.to_ascii_lowercase(),
+            notes: points(v["body"].as_str().unwrap_or_default()),
         })
     }
 }
@@ -176,6 +180,14 @@ impl Updater {
         release.map_or_else(String::new, |r| r.version.to_string())
     }
 
+    pub fn notes(&self) -> Vec<String> {
+        let shared = self.shared.lock().unwrap();
+        shared
+            .release
+            .as_ref()
+            .map_or(Vec::new(), |r| r.notes.clone())
+    }
+
     /// Runs `work` on its own thread, which ends in the stage it returns.
     fn start(&self, stage: Stage, work: impl FnOnce(&dyn Fn(Stage)) -> Stage + Send + 'static) {
         self.shared.lock().unwrap().stage = stage;
@@ -269,6 +281,7 @@ mod tests {
     fn description() -> Value {
         json!({
             "tag_name": "v0.10.0",
+            "body": "- Una cosa\r\n- Otra",
             "assets": [
                 {"name": "notas.txt"},
                 {
@@ -297,6 +310,7 @@ mod tests {
         let release = Release::parse(&description(), REPOSITORY, SETUP).unwrap();
         assert_eq!(release.version, Version(0, 10, 0));
         assert_eq!(release.sha256, "ab".repeat(32));
+        assert_eq!(release.notes, ["Una cosa", "Otra"]);
         assert_eq!(
             release.path,
             "/DarialDev/LolRecorder/releases/download/v0.10.0/LolRecorder-Setup.exe"

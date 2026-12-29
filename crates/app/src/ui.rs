@@ -6,14 +6,16 @@ mod updates;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 
 use anyhow::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
-use crate::Hwnd;
-use crate::config::Config;
+use crate::changelog::Entry;
+use crate::config::{Config, data_folder};
 use crate::events::Mark;
 use crate::gfx::{Align, Color, Font, Gfx, Picture, Rect};
 use crate::library::{DetailMap, Moment, News, Recording, Workers, scan};
@@ -21,6 +23,7 @@ use crate::player::Player;
 use crate::recorder::Recorder;
 use crate::storage::{Saved, saved};
 use crate::update::Updater;
+use crate::{Hwnd, startup};
 
 const SIDEBAR: f32 = 296.0;
 const ROW: f32 = 84.0;
@@ -98,6 +101,8 @@ enum Action {
     Configure(Config),
     StopRecording,
     CheckUpdates,
+    DismissNews,
+    Tab(usize),
     /// Whatever comes next to get the new version.
     Update,
 }
@@ -153,6 +158,18 @@ pub struct App {
     pub dirty: bool,
     commands: Vec<Command>,
     config: Config,
+    /// Kept for the thread that waits for the game's client.
+    with_client: Arc<AtomicBool>,
+    /// Off screen: nothing is drawn and no video is open.
+    pub hidden: bool,
+    /// Finished while hidden.
+    finished: Option<PathBuf>,
+    /// Changes to show after an update.
+    news: Vec<Entry>,
+    /// Something in front takes the mouse.
+    covered: bool,
+    /// Part of the settings on screen.
+    tab: usize,
     /// Open list of events: its first mark and its place, as of the last
     /// frame. It covers whatever is under it.
     popover: Option<(usize, Rect)>,
@@ -165,11 +182,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(hwnd: HWND, scale: f32, folders: Vec<PathBuf>) -> Result<Self> {
+    pub fn new(hwnd: HWND, scale: f32, folders: Vec<PathBuf>, hidden: bool) -> Result<Self> {
+        let first_time = !data_folder().is_some_and(|f| f.exists());
         let gfx = Gfx::new(hwnd, scale)?;
         let player = Player::new(hwnd, &gfx)?;
         let config = Config::load();
         let pictures = marks::load(&gfx)?;
+        let with_client = Arc::new(AtomicBool::new(config.with_client));
+        startup::watch(Hwnd(hwnd), with_client.clone());
         let mut app = Self {
             gfx,
             player,
@@ -204,6 +224,12 @@ impl App {
             dirty: true,
             commands: Vec::new(),
             config,
+            with_client,
+            hidden,
+            finished: None,
+            news: Vec::new(),
+            covered: false,
+            tab: 0,
             popover: None,
             next_popover: None,
             pictures,
@@ -211,10 +237,62 @@ impl App {
             clip: None,
         };
         app.refresh();
-        if !app.items.is_empty() {
+        app.find_news(first_time);
+        if !app.hidden && !app.items.is_empty() {
             app.open(0);
         }
         Ok(app)
+    }
+
+    pub fn auto(&self) -> bool {
+        self.config.auto
+    }
+
+    pub fn toggle_auto(&mut self) {
+        self.run(Action::Configure(Config {
+            auto: !self.config.auto,
+            ..self.config.clone()
+        }));
+        self.dirty = true;
+    }
+
+    /// Whether closing the window leaves the program running.
+    pub fn stays(&self) -> bool {
+        self.config.background
+    }
+
+    /// The window is gone from the screen: lets go of what only it needs.
+    /// Returns whether to explain where it went.
+    pub fn hide(&mut self) -> bool {
+        self.hidden = true;
+        // Also stops listening to the microphone.
+        self.settings = None;
+        self.selected = None;
+        self.popover = None;
+        self.cover = None;
+        self.levels.clear();
+        self.player.close(&self.gfx);
+        self.gfx.trim();
+        let explain = !self.config.explained;
+        if explain {
+            self.config.explained = true;
+            _ = self.config.save();
+        }
+        explain
+    }
+
+    pub fn show(&mut self) {
+        self.dirty = true;
+        if !std::mem::take(&mut self.hidden) {
+            return;
+        }
+        self.refresh();
+        let finished = self.finished.take();
+        let index = finished.and_then(|p| self.items.iter().position(|r| r.path == p));
+        if !self.items.is_empty() {
+            self.open(index.unwrap_or(0));
+            self.scroll_to = 0.0;
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -231,7 +309,12 @@ impl App {
     pub fn recording_changed(&mut self) {
         self.refresh();
         let now = self.recorder.current().map(|(path, _)| path);
-        if let Some(done) = std::mem::replace(&mut self.in_progress, now)
+        let done = std::mem::replace(&mut self.in_progress, now);
+        if self.hidden {
+            self.finished = done.or(self.finished.take());
+            return;
+        }
+        if let Some(done) = done
             && !self.player.playing()
             && self.settings.is_none()
             && let Some(index) = self.items.iter().position(|r| r.path == done)
@@ -371,6 +454,12 @@ impl App {
 
     pub fn key(&mut self, key: Key) -> Option<Command> {
         self.dirty = true;
+        if !self.news.is_empty() {
+            if matches!(key, Key::Escape | Key::Space) {
+                self.dismiss_news();
+            }
+            return None;
+        }
         let step = |app: &mut Self, d: isize| {
             let index = app.selected.map_or(0, |i| i.saturating_add_signed(d));
             if index < app.items.len() {
@@ -483,6 +572,7 @@ impl App {
 
     fn hot(&self, r: Rect) -> bool {
         self.drag.is_none()
+            && !self.covered
             && r.contains(self.mouse)
             && self.clip.is_none_or(|c| c.contains(self.mouse))
             && !self.on_popover()
@@ -524,6 +614,7 @@ impl App {
         self.anims.insert(HEIGHT, h);
         let mut actions = Vec::new();
         let window = Rect::new(0.0, 0.0, w, h);
+        self.covered = !self.news.is_empty();
         if self.fullscreen {
             self.gfx.fill(window, Color::BLACK);
             self.draw_fullscreen(window, &mut actions);
@@ -536,6 +627,9 @@ impl App {
                 self.draw_settings(main, &mut actions);
             } else {
                 self.draw_main(main, &mut actions);
+            }
+            if std::mem::take(&mut self.covered) {
+                self.draw_news(window, &mut actions);
             }
             self.draw_caption(w, &mut actions);
         }
@@ -578,6 +672,10 @@ impl App {
                 }
             }
             Action::Configure(config) => {
+                if config.with_client != self.config.with_client {
+                    startup::set(config.with_client);
+                    self.with_client.store(config.with_client, Relaxed);
+                }
                 self.config = config;
                 self.recorder.configure(self.config.clone());
                 // While dragging a slider, `mouse_up` saves.
@@ -587,6 +685,13 @@ impl App {
             }
             Action::StopRecording => self.recorder.stop(),
             Action::CheckUpdates => self.updater.check(),
+            Action::DismissNews => self.dismiss_news(),
+            Action::Tab(tab) => {
+                self.tab = tab;
+                if let Some(settings) = &mut self.settings {
+                    (settings.scroll, settings.scroll_to) = (0.0, 0.0);
+                }
+            }
             Action::Update => self.update(),
         }
     }

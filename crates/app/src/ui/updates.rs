@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{Action, App, BLUE, Command, FOOTER, INK, SIDEBAR};
+use crate::changelog;
 use crate::gfx::{Align, Color, Font, Rect};
 use crate::update::{CURRENT, Stage, open_page};
 
@@ -68,6 +69,107 @@ impl App {
             Stage::DownloadFailed => Some(("Reintentar", Action::Update)),
             Stage::Ready(_) if !self.recording() => Some(("Instalar", Action::Update)),
             Stage::Checking | Stage::Downloading(_) | Stage::Ready(_) => None,
+        }
+    }
+
+    /// The new version's changes or, without one, those of this version.
+    pub(super) fn draw_notes(&self, x: f32, y: f32, w: f32) -> f32 {
+        let (title, lines) = if self.has_update() {
+            let title = format!("Novedades de la {}", self.updater.version());
+            (title, self.updater.notes())
+        } else {
+            let lines = changelog::of(CURRENT).map_or(Vec::new(), |e| e.lines);
+            (format!("Novedades de la {CURRENT}"), lines)
+        };
+        if lines.is_empty() {
+            return y;
+        }
+        let r = Rect::new(x, y, w, 20.0);
+        self.gfx.text(&title, r, Font::Strong, Align::Left, INK);
+        self.draw_points(&lines, x, y + 30.0, w)
+    }
+
+    /// Returns where the list ends.
+    fn draw_points(&self, lines: &[String], x: f32, mut y: f32, w: f32) -> f32 {
+        for line in lines {
+            self.gfx.circle((x + 4.0, y + 10.0), 2.0, INK.alpha(0.6));
+            let ink = Some(INK.alpha(0.82));
+            y += self
+                .gfx
+                .paragraph(line, (x + 16.0, y), w - 16.0, Font::Body, ink)
+                + 8.0;
+        }
+        y
+    }
+
+    /// Looks up what changed since the user last opened the program.
+    pub(super) fn find_news(&mut self, first_time: bool) {
+        let seen = match &self.config.seen {
+            Some(version) => version.as_str(),
+            // The first version did not keep track.
+            None if !first_time => "0.1.0",
+            None => CURRENT,
+        };
+        self.news = changelog::since(seen);
+        if self.news.is_empty() {
+            self.dismiss_news();
+        }
+    }
+
+    pub(super) fn dismiss_news(&mut self) {
+        self.news.clear();
+        if self.config.seen.as_deref() != Some(CURRENT) {
+            self.config.seen = Some(CURRENT.to_owned());
+            _ = self.config.save();
+        }
+    }
+
+    /// The changes, over everything else, after an update.
+    pub(super) fn draw_news(&mut self, window: Rect, actions: &mut Vec<Action>) {
+        self.gfx.fill(window, Color::BLACK.alpha(0.55));
+        let w = 500.0;
+        let inner = w - 64.0;
+        // As many versions as fit; the rest is on GitHub.
+        let room = window.h - 60.0 - 150.0;
+        let measure = |line: &String| {
+            let at = (0.0, 0.0);
+            self.gfx.paragraph(line, at, inner - 16.0, Font::Body, None) + 8.0
+        };
+        let (mut entries, mut height) = (Vec::new(), 0.0);
+        for entry in &self.news {
+            let h = 44.0 + entry.lines.iter().map(measure).sum::<f32>();
+            if !entries.is_empty() && height + h > room {
+                break;
+            }
+            height += h;
+            entries.push(entry.clone());
+        }
+        let h = height + 150.0;
+        let (cx, cy) = window.center();
+        let panel = Rect::new(cx - w / 2.0, cy - h / 2.0, w, h);
+        self.gfx.shadow(panel, 16.0, 1.0);
+        self.gfx.round(panel, 16.0, Color(0.085, 0.09, 0.12, 1.0));
+        self.gfx.outline(panel, 16.0, 1.0, INK.alpha(0.08));
+        let x = panel.x + 32.0;
+        let title = Rect::new(x, panel.y + 24.0, inner, 36.0);
+        self.gfx
+            .text("Novedades", title, Font::Title, Align::Left, INK);
+        let mut y = panel.y + 74.0;
+        for entry in &entries {
+            let r = Rect::new(x, y, inner, 20.0);
+            let version = format!("Versión {}", entry.version);
+            self.gfx
+                .text(&version, r, Font::Small, Align::Left, INK.alpha(0.55));
+            y = self.draw_points(&entry.lines, x, y + 30.0, inner) + 14.0;
+        }
+        let r = Rect::new(
+            panel.right() - 32.0 - 100.0,
+            panel.bottom() - 58.0,
+            100.0,
+            34.0,
+        );
+        if self.pill(81, r, "Listo", Font::Body, true) {
+            actions.push(Action::DismissNews);
         }
     }
 

@@ -89,6 +89,15 @@ impl Player {
         self.apply_volume();
     }
 
+    /// Lets go of the video and the memory it takes.
+    pub fn close(&mut self, gfx: &Gfx) {
+        if let Ok(mut fresh) = Self::new(gfx.hwnd, gfx) {
+            (fresh.volume, fresh.muted) = (self.volume, self.muted);
+            fresh.apply_volume();
+            *self = fresh;
+        }
+    }
+
     pub fn on_event(&mut self, event: u32) {
         match MF_MEDIA_ENGINE_EVENT(event as i32) {
             MF_MEDIA_ENGINE_EVENT_ERROR => (self.failed, self.waiting) = (true, false),

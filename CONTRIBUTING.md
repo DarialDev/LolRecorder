@@ -19,7 +19,9 @@ cargo build --release
 `cargo test --workspace` corre las pruebas.
 
 Para probar la app sin abrir el juego: `LOLREC_GAME` indica qué otro programa
-grabar y `LOLREC_VIDEOS`, dónde guardar.
+grabar y `LOLREC_VIDEOS`, dónde guardar. `LOLREC_CLIENT` reemplaza al cliente.
+
+`CHANGELOG.md` se muestra en la app y en cada release: puntos cortos, uno por línea.
 
 ## Problemas conocidos
 

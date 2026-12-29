@@ -414,6 +414,45 @@ impl Gfx {
         metrics.widthIncludingTrailingWhitespace
     }
 
+    /// Text over as many lines as it needs. Returns its height; without a
+    /// colour it is only measured.
+    pub fn paragraph(
+        &self,
+        text: &str,
+        (x, y): (f32, f32),
+        width: f32,
+        font: Font,
+        color: Option<Color>,
+    ) -> f32 {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let format = &self.fonts[font as usize];
+            let layout = self.dwrite.CreateTextLayout(&utf16, format, width, 4000.0);
+            _ = layout.and_then(|l| {
+                l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                if let Some(color) = color {
+                    let at = Vector2 { x, y };
+                    let brush = self.paint(color);
+                    self.ctx
+                        .DrawTextLayout(at, &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                l.GetMetrics(&mut metrics)
+            });
+        }
+        metrics.height
+    }
+
+    /// Gives back graphics memory that is only kept for speed.
+    pub fn trim(&self) {
+        unsafe {
+            self.ctx.Flush(None, None).ok();
+            _ = self.device.cast::<IDXGIDevice3>().map(|d| d.Trim());
+        }
+    }
+
     /// Bitmap from top-down BGRA pixels.
     pub fn bitmap(&self, width: u32, height: u32, pixels: &[u8]) -> Result<ID2D1Bitmap1> {
         assert!(pixels.len() >= (width * height * 4) as usize);

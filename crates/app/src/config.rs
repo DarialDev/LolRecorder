@@ -29,6 +29,14 @@ pub struct Config {
     pub mbps: Option<u32>,
     /// Most space for recordings, in GB. The oldest are deleted to stay below.
     pub max_space: Option<u32>,
+    /// Closing the window leaves the program next to the clock.
+    pub background: bool,
+    /// The user has been told where the window goes.
+    pub explained: bool,
+    /// Open along with League of Legends. Needs `background`.
+    pub with_client: bool,
+    /// Version whose changes the user has already seen.
+    pub seen: Option<String>,
     /// Ask GitHub for new versions.
     pub updates: bool,
 }
@@ -44,6 +52,10 @@ impl Default for Config {
             fps: 60,
             mbps: None,
             max_space: None,
+            background: true,
+            explained: false,
+            with_client: false,
+            seen: None,
             updates: true,
         }
     }
@@ -83,6 +95,10 @@ impl Config {
             "fps": self.fps,
             "mbps": self.mbps,
             "max_space": self.max_space,
+            "background": self.background,
+            "explained": self.explained,
+            "with_client": self.with_client,
+            "seen": self.seen,
             "updates": self.updates,
         });
         format!("{value:#}")
@@ -92,9 +108,10 @@ impl Config {
     fn parse(text: &str) -> Self {
         let v: Value = serde_json::from_str(text).unwrap_or_default();
         let default = Self::default();
+        let flag = |key: &str, default| v[key].as_bool().unwrap_or(default);
         let number = |key: &str| v[key].as_u64().map(|n| n as u32);
         Self {
-            auto: v["auto"].as_bool().unwrap_or(default.auto),
+            auto: flag("auto", default.auto),
             sound: match v["sound"].as_str() {
                 Some("system") => Sound::System,
                 Some("off") => Sound::Off,
@@ -112,7 +129,11 @@ impl Config {
                 .unwrap_or(default.fps),
             mbps: number("mbps").map(|m| m.clamp(MBPS.0, MBPS.1)),
             max_space: number("max_space").map(|s| s.clamp(SPACE.0, SPACE.1)),
-            updates: v["updates"].as_bool().unwrap_or(default.updates),
+            background: flag("background", default.background),
+            explained: flag("explained", default.explained),
+            with_client: flag("with_client", default.with_client),
+            seen: v["seen"].as_str().map(str::to_owned),
+            updates: flag("updates", default.updates),
         }
     }
 }
@@ -135,6 +156,10 @@ mod tests {
             fps: 120,
             mbps: Some(25),
             max_space: Some(120),
+            background: false,
+            explained: true,
+            with_client: true,
+            seen: Some("0.1.0".into()),
             updates: false,
         };
         assert_eq!(Config::parse(&config.to_text()), config);

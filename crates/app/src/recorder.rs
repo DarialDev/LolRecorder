@@ -20,6 +20,11 @@ fn game() -> String {
     std::env::var("LOLREC_GAME").unwrap_or_else(|_| "League of Legends.exe".into())
 }
 
+/// Whether this copy is only trying things out, next to the real one.
+pub fn testing() -> bool {
+    std::env::var_os("LOLREC_GAME").is_some()
+}
+
 struct Shared {
     config: Mutex<Config>,
     stop: AtomicBool,

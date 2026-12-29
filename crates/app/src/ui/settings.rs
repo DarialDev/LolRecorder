@@ -10,6 +10,12 @@ use crate::storage::{self, GB};
 const DARK: Color = Color(0.07, 0.07, 0.09, 1.0);
 const ROW: f32 = 40.0;
 
+const TABS: [&str; 5] = ["General", "Video", "Audio", "Espacio", "Actualizaciones"];
+const VIDEO: usize = 1;
+const AUDIO: usize = 2;
+const SPACE_TAB: usize = 3;
+const UPDATES: usize = 4;
+
 /// State of the screen while it is open.
 pub struct Settings {
     microphones: Vec<Device>,
@@ -74,11 +80,18 @@ impl App {
         (area.x + 36.0, 36.0)
     }
 
+    fn change(&self, actions: &mut Vec<Action>, change: &dyn Fn(&mut Config)) {
+        let mut new = self.config.clone();
+        change(&mut new);
+        actions.push(Action::Configure(new));
+    }
+
     pub(super) fn draw_settings(&mut self, area: Rect, actions: &mut Vec<Action>) {
         let Some(settings) = &mut self.settings else {
             return;
         };
-        let view = Rect::new(area.x, HEADER, area.w, area.h - HEADER);
+        let top = HEADER + 56.0;
+        let view = Rect::new(area.x, top, area.w, area.h - top);
         let content = self.anims.get(&CONTENT).copied().unwrap_or(0.0);
         let limit = (content - view.h).max(0.0);
         settings.scroll_to = settings.scroll_to.clamp(0.0, limit);
@@ -90,9 +103,10 @@ impl App {
             settings.scroll = settings.scroll_to;
         }
         let scroll = settings.scroll;
-        let default_name = settings.default_microphone.as_ref().map(|d| d.name.clone());
-        let mut devices = settings.microphones.clone();
-        let level = settings.listen(self.config.microphone.as_ref(), self.anims[&DT]);
+        if self.tab != AUDIO {
+            // Listens only while its level is on screen.
+            settings.meter = None;
+        }
 
         if self.icon_button(200, icon::LEAVE, Self::back_button(area), 36.0) {
             actions.push(Action::Settings);
@@ -100,27 +114,120 @@ impl App {
         let title = Rect::new(area.x + 62.0, 14.0, 300.0, 44.0);
         self.gfx
             .text("Ajustes", title, Font::Title, Align::Left, INK);
-
-        let config = self.config.clone();
-        let set = |actions: &mut Vec<Action>, change: &dyn Fn(&mut Config)| {
-            let mut new = config.clone();
-            change(&mut new);
-            actions.push(Action::Configure(new));
-        };
         let x = area.x + 28.0;
         let w = (area.w - 56.0).min(560.0);
+        self.draw_tabs(x - 12.0, HEADER + 2.0, actions);
+
         self.gfx.push_clip(view);
         self.clip = Some(view);
         let mut y = view.y + 6.0 - scroll;
-
-        if self.recorder.current().is_some() {
+        if self.recorder.current().is_some() && [VIDEO, AUDIO].contains(&self.tab) {
             let note = "Los cambios se aplican en la próxima partida.";
             let r = Rect::new(x, y, w, 20.0);
             self.gfx
                 .text(note, r, Font::Small, Align::Left, INK.alpha(0.75));
             y += 34.0;
         }
+        y = match self.tab {
+            VIDEO => self.draw_video_settings(x, y, w, actions),
+            AUDIO => self.draw_audio_settings(x, y, w, actions),
+            SPACE_TAB => self.draw_space_settings(x, y, w, actions),
+            UPDATES => self.draw_update_settings(x, y, w, actions),
+            _ => self.draw_general_settings(x, y, w, actions),
+        };
+        y += 24.0;
+        self.anims.insert(CONTENT, y + scroll - view.y);
+        self.clip = None;
+        self.gfx.pop_clip();
 
+        if limit > 0.0 {
+            let bar = Rect::new(
+                area.right() - 8.0,
+                view.y + scroll / content * view.h,
+                3.0,
+                (view.h / content * view.h).max(30.0),
+            );
+            self.gfx.round(bar, 1.5, INK.alpha(0.25));
+        }
+    }
+
+    fn draw_tabs(&mut self, x: f32, y: f32, actions: &mut Vec<Action>) {
+        let mut places = Vec::new();
+        let mut at = x;
+        for name in TABS {
+            let width = self.gfx.text_width(name, Font::Body) + 24.0;
+            places.push(Rect::new(at, y, width, 34.0));
+            at += width + 2.0;
+        }
+        let current = places[self.tab.min(TABS.len() - 1)];
+        let left = self.ease(205, current.x, 20.0);
+        let width = self.ease(206, current.w, 20.0);
+        let mark = Rect::new(left, y, width, 34.0);
+        self.gfx.round(mark, 17.0, INK.alpha(0.14));
+        for (i, (name, r)) in TABS.iter().zip(places).enumerate() {
+            let on = i == self.tab;
+            let hot = self.hot(r);
+            let t = self.ease(180 + i as u32, (hot || on) as u32 as f32, 16.0);
+            let color = INK.alpha(0.62 + 0.38 * t);
+            self.gfx.text(name, r, Font::Body, Align::Center, color);
+            if hot && self.pressed && !on {
+                actions.push(Action::Tab(i));
+            }
+        }
+    }
+
+    fn draw_general_settings(
+        &mut self,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
+        let config = self.config.clone();
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Al cerrar la ventana",
+            "En segundo plano sigue grabando, desde los íconos ocultos.",
+        );
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Seguir en segundo plano", "Salir"];
+        if let Some(i) = self.segments(290, r, &names, !config.background as usize) {
+            self.change(actions, &|c| {
+                c.background = i == 0;
+                // It has to be running to notice the game.
+                c.with_client &= c.background;
+            });
+        }
+        y += 66.0;
+
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Abrir con League of Legends",
+            "Espera en segundo plano desde que se inicia Windows.",
+        );
+        let r = Rect::new(x, y, w, 38.0);
+        if let Some(i) = self.segments(295, r, &["Sí", "No"], !config.with_client as usize) {
+            self.change(actions, &|c| {
+                c.with_client = i == 0;
+                c.background |= c.with_client;
+            });
+        }
+        y += 66.0;
+        y
+    }
+
+    fn draw_video_settings(
+        &mut self,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
+        let config = self.config.clone();
         y = self.heading(
             x,
             y,
@@ -132,7 +239,7 @@ impl App {
         let names = ["Original", "1440p", "1080p", "720p"];
         let r = Rect::new(x, y, w, 38.0);
         if let Some(i) = self.segments(210, r, &names, current.unwrap_or(0)) {
-            set(actions, &|c| c.max_height = HEIGHTS[i]);
+            self.change(actions, &|c| c.max_height = HEIGHTS[i]);
         }
         y += 66.0;
 
@@ -140,7 +247,7 @@ impl App {
         let current = FPS.iter().position(|f| *f == config.fps);
         let r = Rect::new(x, y, w, 38.0);
         if let Some(i) = self.segments(220, r, &["30", "60", "120"], current.unwrap_or(1)) {
-            set(actions, &|c| c.fps = FPS[i]);
+            self.change(actions, &|c| c.fps = FPS[i]);
         }
         y += 66.0;
 
@@ -155,7 +262,7 @@ impl App {
         let r = Rect::new(x, y, w, 38.0);
         let names = ["Automático", "Fijo"];
         if let Some(i) = self.segments(230, r, &names, config.mbps.is_some() as usize) {
-            set(actions, &|c| {
+            self.change(actions, &|c| {
                 c.mbps = (i == 1).then(|| c.mbps.unwrap_or(30))
             });
         }
@@ -167,35 +274,28 @@ impl App {
                 self.slider(240, Drag::Setting, slider, (mbps - MBPS.0) as f32 / span);
             let value = MBPS.0 + (at * span).round() as u32;
             if moved && value != mbps {
-                set(actions, &|c| c.mbps = Some(value));
+                self.change(actions, &|c| c.mbps = Some(value));
             }
             y += 42.0;
         }
         y += 28.0;
+        y
+    }
 
-        let about = self.space_summary(config.max_space);
-        y = self.heading(x, y, w, "Espacio para grabaciones", &about);
-        let r = Rect::new(x, y, w, 38.0);
-        let names = ["Sin límite", "Limitar"];
-        if let Some(i) = self.segments(290, r, &names, config.max_space.is_some() as usize) {
-            set(actions, &|c| {
-                c.max_space = (i == 1).then(|| c.max_space.unwrap_or(100))
-            });
-        }
-        y += 38.0;
-        if let Some(space) = config.max_space {
-            let slider = Rect::new(x + 8.0, y + 10.0, w - 16.0, 32.0);
-            let span = (SPACE.1 - SPACE.0) as f32;
-            let at = (space - SPACE.0) as f32 / span;
-            let (at, moved) = self.slider(295, Drag::Space, slider, at);
-            let value = SPACE.0 + (at * span / 10.0).round() as u32 * 10;
-            if moved && value != space {
-                set(actions, &|c| c.max_space = Some(value));
-            }
-            y += 42.0;
-        }
-        y += 28.0;
-
+    fn draw_audio_settings(
+        &mut self,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
+        let config = self.config.clone();
+        let Some(settings) = &mut self.settings else {
+            return y;
+        };
+        let default_name = settings.default_microphone.as_ref().map(|d| d.name.clone());
+        let mut devices = settings.microphones.clone();
+        let level = settings.listen(config.microphone.as_ref(), self.anims[&DT]);
         y = self.heading(
             x,
             y,
@@ -207,7 +307,7 @@ impl App {
         let names = ["Solo el juego", "Todo Windows", "Sin sonido"];
         let r = Rect::new(x, y, w, 38.0);
         if let Some(i) = self.segments(250, r, &names, current.unwrap_or(0)) {
-            set(actions, &|c| c.sound = SOUNDS[i]);
+            self.change(actions, &|c| c.sound = SOUNDS[i]);
         }
         y += 66.0;
 
@@ -244,7 +344,7 @@ impl App {
                     id,
                     name: name.clone(),
                 });
-                set(actions, &|c| c.microphone = device.clone());
+                self.change(actions, &|c| c.microphone = device.clone());
             }
             y += ROW;
         }
@@ -265,18 +365,61 @@ impl App {
             let (at, moved) = self.slider(260, Drag::Microphone, slider, at);
             let value = (at * at * MAX_VOLUME as f32 / 10.0).round() as u32 * 10;
             if moved && value != volume {
-                set(actions, &|c| c.microphone_volume = value);
+                self.change(actions, &|c| c.microphone_volume = value);
             }
             y += 56.0;
         }
         y += 28.0;
+        y
+    }
 
+    fn draw_space_settings(
+        &mut self,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
+        let config = self.config.clone();
+        let about = self.space_summary(config.max_space);
+        y = self.heading(x, y, w, "Espacio para grabaciones", &about);
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Sin límite", "Limitar"];
+        if let Some(i) = self.segments(275, r, &names, config.max_space.is_some() as usize) {
+            self.change(actions, &|c| {
+                c.max_space = (i == 1).then(|| c.max_space.unwrap_or(100))
+            });
+        }
+        y += 38.0;
+        if let Some(space) = config.max_space {
+            let slider = Rect::new(x + 8.0, y + 10.0, w - 16.0, 32.0);
+            let span = (SPACE.1 - SPACE.0) as f32;
+            let at = (space - SPACE.0) as f32 / span;
+            let (at, moved) = self.slider(285, Drag::Space, slider, at);
+            let value = SPACE.0 + (at * span / 10.0).round() as u32 * 10;
+            if moved && value != space {
+                self.change(actions, &|c| c.max_space = Some(value));
+            }
+            y += 42.0;
+        }
+        y += 28.0;
+        y
+    }
+
+    fn draw_update_settings(
+        &mut self,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
+        let config = self.config.clone();
         let about = self.update_summary();
         y = self.heading(x, y, w, "Buscar actualizaciones", &about);
         let r = Rect::new(x, y, w, 38.0);
         let names = ["Automáticamente", "Manualmente"];
         if let Some(i) = self.segments(270, r, &names, !config.updates as usize) {
-            set(actions, &|c| c.updates = i == 0);
+            self.change(actions, &|c| c.updates = i == 0);
         }
         y += 50.0;
         if let Some((name, action)) = self.update_step() {
@@ -285,21 +428,9 @@ impl App {
                 actions.push(action);
             }
         }
-        y += 34.0;
-        y += 24.0;
-        self.anims.insert(CONTENT, y + scroll - view.y);
-        self.clip = None;
-        self.gfx.pop_clip();
-
-        if limit > 0.0 {
-            let bar = Rect::new(
-                area.right() - 8.0,
-                view.y + scroll / content * view.h,
-                3.0,
-                (view.h / content * view.h).max(30.0),
-            );
-            self.gfx.round(bar, 1.5, INK.alpha(0.25));
-        }
+        y += 58.0;
+        y = self.draw_notes(x, y, w);
+        y
     }
 
     fn space_summary(&self, limit: Option<u32>) -> String {

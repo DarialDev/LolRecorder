@@ -36,6 +36,7 @@ para ver cómo empezó la pelea. Los que pasan casi juntos se agrupan en un solo
 - Hasta 120 FPS, en la resolución del juego o en una menor para ahorrar espacio.
 - Solo el sonido del juego, o también Discord y la música.
 - Micrófono con volumen propio, para que la voz no quede tapada.
+- Puede abrirse sola con League of Legends.
 - Límite de espacio en disco: al llenarse, se borran las partidas más viejas.
 
 ## Liviana
@@ -53,8 +54,8 @@ ningún lado.
    y abrirlo.
 2. Si Windows muestra un aviso azul, elegir **Más información** y después
    **Ejecutar de todas formas**. Aparece porque el instalador todavía no tiene
-   una firma digital, que es paga.
-3. Dejar la app abierta y jugar.
+   una firma digital.
+3. Jugar. Al cerrar la ventana, la app sigue en los íconos ocultos.
 
 Cuando hay una versión nueva, la app avisa y se actualiza con un clic.
 
