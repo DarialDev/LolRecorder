@@ -1,0 +1,479 @@
+#![windows_subsystem = "windows"]
+//! LolRecorder: records League of Legends games and plays them back.
+
+mod config;
+mod events;
+mod gfx;
+mod library;
+mod player;
+mod recorder;
+mod ui;
+
+use std::cell::RefCell;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    ValidateRect,
+};
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, HSTRING, w};
+
+use ui::{App, CAPTION, Command, Key, TITLE_BAR};
+
+pub const WM_PLAYER: u32 = WM_APP;
+pub const WM_WAKE: u32 = WM_APP + 1;
+pub const WM_RECORDER: u32 = WM_APP + 2;
+const CLOCK_TIMER: usize = 1;
+const MOVE_TIMER: usize = 2;
+
+/// Window handle that worker threads may post messages to.
+#[derive(Clone, Copy)]
+pub struct Hwnd(pub HWND);
+
+impl Hwnd {
+    /// Posts a parameterless message. A method, so closures capture the whole
+    /// (sendable) wrapper instead of the raw handle inside.
+    pub fn post(self, msg: u32) {
+        unsafe { _ = PostMessageW(Some(self.0), msg, WPARAM(0), LPARAM(0)) };
+    }
+}
+// SAFETY: posting messages to a window is allowed from any thread.
+unsafe impl Send for Hwnd {}
+unsafe impl Sync for Hwnd {}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static RESTORE: RefCell<WINDOWPLACEMENT> = RefCell::new(WINDOWPLACEMENT::default());
+}
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+fn main() {
+    if let Err(e) = run() {
+        let text = HSTRING::from(format!("LolRecorder no pudo continuar.\n\n{e:#}"));
+        unsafe { MessageBoxW(None, &text, w!("LolRecorder"), MB_ICONERROR) };
+    }
+}
+
+fn run() -> Result<()> {
+    unsafe {
+        // A second copy would record every game twice. One that watches
+        // another program (see `recorder::game`) can run alongside.
+        let title = match std::env::var_os("LOLREC_GAME") {
+            Some(_) => "LolRecorder (prueba)",
+            None => "LolRecorder",
+        };
+        let _mutex = CreateMutexW(
+            None,
+            false,
+            &HSTRING::from(format!("{title}.SingleInstance")),
+        )?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(other) = FindWindowW(w!("LolRecorder"), &HSTRING::from(title)) {
+                _ = ShowWindow(other, SW_RESTORE);
+                _ = SetForegroundWindow(other);
+            }
+            return Ok(());
+        }
+        _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+
+        let videos = videos_folder()?;
+        // Our own recordings always come first in `folders`; games recorded
+        // earlier with Ascent and any folder given as argument join the list.
+        let mut folders = vec![videos.join("LolRecorder"), videos.join("Ascent")];
+        for extra in std::env::args_os().skip(1).map(PathBuf::from) {
+            if !folders.contains(&extra) {
+                folders.push(extra);
+            }
+        }
+        let hwnd = create_window(title)?;
+        let app = App::new(hwnd, GetDpiForWindow(hwnd) as f32 / 96.0, folders)?;
+        APP.set(Some(app));
+        SetTimer(Some(hwnd), CLOCK_TIMER, 1000, None);
+        _ = ShowWindow(hwnd, SW_SHOW);
+
+        let result = message_loop(hwnd);
+        // Finishes a recording in progress before exiting.
+        drop(APP.take());
+        _ = MFShutdown();
+        result
+    }
+}
+
+unsafe fn message_loop(hwnd: HWND) -> Result<()> {
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    return Ok(());
+                }
+                _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let (drawn, polling) = with_app(step).transpose()?.unwrap_or((false, false));
+            if !drawn {
+                // Short waits last up to 16 ms with Windows' default timer, enough
+                // to show video frames late, so follow the display instead.
+                let visible = polling && !IsIconic(hwnd).as_bool();
+                if visible && DwmFlush().is_ok() {
+                    continue;
+                }
+                let wait = if polling { 15 } else { u32::MAX };
+                MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+}
+
+/// Advances playback and redraws if needed: (drew something, wants polling).
+fn step(app: &mut App) -> Result<(bool, bool)> {
+    let polling = app.tick()?;
+    // Nothing paces drawing while minimised; restoring repaints.
+    let draw = app.dirty && !unsafe { IsIconic(app.gfx.hwnd) }.as_bool();
+    if draw {
+        app.draw()?;
+    }
+    Ok((draw, polling))
+}
+
+/// `None` while the app is being created, destroyed or already in use further
+/// up the stack (window calls can re-enter the window procedure).
+fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+unsafe fn videos_folder() -> Result<PathBuf> {
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None)?;
+        let folder = path.to_string().context("invalid Videos folder")?;
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0.cast()));
+        Ok(folder.into())
+    }
+}
+
+unsafe fn create_window(title: &str) -> Result<HWND> {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("LolRecorder"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let width = ((1320.0 * scale) as i32).min(sw * 9 / 10);
+        let height = ((860.0 * scale) as i32).min(sh * 9 / 10);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            w!("LolRecorder"),
+            &HSTRING::from(title),
+            WS_OVERLAPPEDWINDOW,
+            (sw - width) / 2,
+            (sh - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let dark = BOOL(1);
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<BOOL>() as u32,
+        );
+        // Keeps the system shadow and rounded corners without a title bar.
+        let margins = MARGINS {
+            cyTopHeight: 1,
+            ..Default::default()
+        };
+        _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+        SetWindowPos(hwnd, None, 0, 0, 0, 0, flags)?;
+        Ok(hwnd)
+    }
+}
+
+fn frame_thickness(hwnd: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
+fn point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: lparam.0 as i16 as i32,
+        y: (lparam.0 >> 16) as i16 as i32,
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE if wparam.0 != 0 => {
+                if FULLSCREEN.load(Relaxed) {
+                    return LRESULT(0);
+                }
+                // Keep the invisible resize borders but take over the title bar.
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let top = params.rgrc[0].top;
+                DefWindowProcW(hwnd, msg, wparam, lparam);
+                params.rgrc[0].top = top
+                    + if IsZoomed(hwnd).as_bool() {
+                        frame_thickness(hwnd)
+                    } else {
+                        0
+                    };
+                return LRESULT(0);
+            }
+            WM_NCHITTEST => {
+                let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if hit.0 != HTCLIENT as isize || FULLSCREEN.load(Relaxed) {
+                    return hit;
+                }
+                let mut at = point(lparam);
+                _ = ScreenToClient(hwnd, &mut at);
+                let mut client = RECT::default();
+                _ = GetClientRect(hwnd, &mut client);
+                let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+                let on_buttons = at.x as f32 >= client.right as f32 - CAPTION * scale;
+                let place = (at.x as f32 / scale, at.y as f32 / scale);
+                let on_widget = with_app(|app| app.widget_at(place)).unwrap_or(false);
+                let hit = if on_widget || on_buttons && (at.y as f32) < 34.0 * scale {
+                    HTCLIENT
+                } else if at.y < frame_thickness(hwnd) && !IsZoomed(hwnd).as_bool() {
+                    HTTOP
+                } else if (at.y as f32) < TITLE_BAR * scale {
+                    HTCAPTION
+                } else {
+                    HTCLIENT
+                };
+                return LRESULT(hit as isize);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT | WM_SIZE => {
+                _ = ValidateRect(Some(hwnd), None);
+                if wparam.0 != SIZE_MINIMIZED as usize || msg == WM_PAINT {
+                    with_app(|app| {
+                        app.maximized = IsZoomed(hwnd).as_bool();
+                        app.dirty = true;
+                        // Also reached while Windows runs its own resize loop.
+                        _ = app.draw();
+                    });
+                }
+                return LRESULT(0);
+            }
+            WM_GETMINMAXINFO => {
+                let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT {
+                    x: (880.0 * scale) as i32,
+                    y: (600.0 * scale) as i32,
+                };
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let r = &*(lparam.0 as *const RECT);
+                with_app(|app| app.gfx.scale = (wparam.0 & 0xffff) as f32 / 96.0);
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                return LRESULT(0);
+            }
+            WM_ENTERSIZEMOVE => {
+                SetTimer(Some(hwnd), MOVE_TIMER, 10, None);
+            }
+            WM_EXITSIZEMOVE => {
+                _ = KillTimer(Some(hwnd), MOVE_TIMER);
+            }
+            WM_TIMER => {
+                with_app(|app| {
+                    if wparam.0 == MOVE_TIMER {
+                        _ = step(app);
+                    } else if app.recording() || app.fullscreen {
+                        app.dirty = true;
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                let at = point(lparam);
+                let commands = with_app(|app| {
+                    let at = (at.x as f32 / app.gfx.scale, at.y as f32 / app.gfx.scale);
+                    app.mouse_move(at);
+                    match msg {
+                        WM_LBUTTONDOWN => {
+                            SetCapture(hwnd);
+                            app.mouse_down().unwrap_or_default()
+                        }
+                        WM_LBUTTONUP => {
+                            _ = ReleaseCapture();
+                            app.mouse_up();
+                            Vec::new()
+                        }
+                        _ => Vec::new(),
+                    }
+                });
+                if msg == WM_MOUSEMOVE {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    _ = TrackMouseEvent(&mut track);
+                }
+                // Run outside the borrow: these re-enter this procedure.
+                for command in commands.unwrap_or_default() {
+                    execute(hwnd, command);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE | WM_NCMOUSEMOVE => {
+                with_app(|app| app.mouse_move((-1.0, -1.0)));
+            }
+            WM_MOUSEWHEEL => {
+                let notches = (wparam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                with_app(|app| app.wheel(notches));
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                let key = match VIRTUAL_KEY(wparam.0 as u16) {
+                    VK_SPACE | VK_K => Key::Space,
+                    VK_LEFT => Key::Left,
+                    VK_RIGHT => Key::Right,
+                    VK_UP => Key::Up,
+                    VK_DOWN => Key::Down,
+                    VK_F | VK_F11 => Key::Full,
+                    VK_ESCAPE => Key::Escape,
+                    VK_M => Key::Mute,
+                    VK_J => Key::Previous,
+                    VK_L => Key::Next,
+                    _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+                };
+                if let Some(command) = with_app(|app| app.key(key)).flatten() {
+                    execute(hwnd, command);
+                }
+                return LRESULT(0);
+            }
+            WM_PLAYER => {
+                with_app(|app| {
+                    app.player.on_event(wparam.0 as u32);
+                    app.dirty = true;
+                });
+                return LRESULT(0);
+            }
+            WM_WAKE => {
+                with_app(|app| app.collect_news());
+                return LRESULT(0);
+            }
+            WM_RECORDER => {
+                with_app(|app| app.recording_changed());
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn execute(hwnd: HWND, command: Command) {
+    unsafe {
+        match command {
+            Command::Minimize => _ = ShowWindow(hwnd, SW_MINIMIZE),
+            Command::Maximize => {
+                let show = if IsZoomed(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                _ = ShowWindow(hwnd, show);
+            }
+            Command::Close => _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)),
+            Command::Fullscreen => toggle_fullscreen(hwnd),
+            Command::Reveal => {
+                if let Some(path) = with_app(|app| app.selected_path()).flatten() {
+                    _ = std::process::Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{}\"", path.display()))
+                        .spawn();
+                }
+            }
+        }
+    }
+}
+
+unsafe fn toggle_fullscreen(hwnd: HWND) {
+    unsafe {
+        let on = !FULLSCREEN.load(Relaxed);
+        FULLSCREEN.store(on, Relaxed);
+        with_app(|app| app.fullscreen = on);
+        if on {
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            _ = GetWindowPlacement(hwnd, &mut placement);
+            RESTORE.set(placement);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+            let r = info.rcMonitor;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, SWP_FRAMECHANGED);
+        } else {
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize,
+            );
+            RESTORE.with_borrow(|p| _ = SetWindowPlacement(hwnd, p));
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+            _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+        }
+    }
+}

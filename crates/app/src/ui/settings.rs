@@ -1,0 +1,365 @@
+//! The settings screen, shown in place of the player.
+
+use lolrec_engine::{CEILING, Device, Meter, Microphone, microphones};
+
+use super::{Action, App, BLUE, DT, Drag, HEADER, INK, RED, icon};
+use crate::config::{Config, FPS, HEIGHTS, MAX_VOLUME, MBPS, SOUNDS};
+use crate::gfx::{Align, Color, Font, Rect};
+
+const DARK: Color = Color(0.07, 0.07, 0.09, 1.0);
+const ROW: f32 = 40.0;
+
+/// State of the screen while it is open.
+pub struct Settings {
+    microphones: Vec<Device>,
+    default_microphone: Option<Device>,
+    /// Runs while a microphone is chosen, along with that choice's id.
+    meter: Option<(String, Meter)>,
+    /// Shown level, which falls gently.
+    level: f32,
+    pub scroll: f32,
+    pub scroll_to: f32,
+}
+
+impl Settings {
+    pub fn open() -> Self {
+        let (microphones, default_microphone) = microphones().unwrap_or_default();
+        Self {
+            microphones,
+            default_microphone,
+            meter: None,
+            level: 0.0,
+            scroll: 0.0,
+            scroll_to: 0.0,
+        }
+    }
+
+    /// Level of the chosen microphone, listening to it if not doing so yet.
+    fn listen(&mut self, chosen: Option<&Device>, dt: f32) -> f32 {
+        let id = chosen.map(|d| &d.id);
+        if self.meter.as_ref().map(|m| &m.0) != id {
+            self.meter = id.map(|id| {
+                let microphone = match id.is_empty() {
+                    true => Microphone::Default,
+                    false => Microphone::Device(id.clone()),
+                };
+                (id.clone(), Meter::start(microphone))
+            });
+        }
+        let peak = self.meter.as_ref().map_or(0.0, |m| m.1.take_peak());
+        self.level = peak.max(self.level * (-2.0 * dt).exp());
+        self.level
+    }
+}
+
+/// Position of a level on the meter, which spans 60 dB.
+fn on_meter(level: f32) -> f32 {
+    (1.0 + 20.0 * level.max(1e-6).log10() / 60.0).clamp(0.0, 1.0)
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let part = |a: f32, b: f32| a + (b - a) * t;
+    Color(
+        part(a.0, b.0),
+        part(a.1, b.1),
+        part(a.2, b.2),
+        part(a.3, b.3),
+    )
+}
+
+impl App {
+    /// Where the button that leaves the settings goes.
+    pub(super) fn back_button(area: Rect) -> (f32, f32) {
+        (area.x + 36.0, 36.0)
+    }
+
+    pub(super) fn draw_settings(&mut self, area: Rect, actions: &mut Vec<Action>) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let view = Rect::new(area.x, HEADER, area.w, area.h - HEADER);
+        let content = self.anims.get(&CONTENT).copied().unwrap_or(0.0);
+        let limit = (content - view.h).max(0.0);
+        settings.scroll_to = settings.scroll_to.clamp(0.0, limit);
+        let left = settings.scroll_to - settings.scroll;
+        settings.scroll += left * (1.0 - (-18.0 * self.anims[&DT]).exp());
+        if left.abs() > 0.3 {
+            self.animating = true;
+        } else {
+            settings.scroll = settings.scroll_to;
+        }
+        let scroll = settings.scroll;
+        let default_name = settings.default_microphone.as_ref().map(|d| d.name.clone());
+        let mut devices = settings.microphones.clone();
+        let level = settings.listen(self.config.microphone.as_ref(), self.anims[&DT]);
+
+        if self.icon_button(200, icon::LEAVE, Self::back_button(area), 36.0) {
+            actions.push(Action::Settings);
+        }
+        let title = Rect::new(area.x + 62.0, 14.0, 300.0, 44.0);
+        self.gfx
+            .text("Ajustes", title, Font::Title, Align::Left, INK);
+
+        let config = self.config.clone();
+        let set = |actions: &mut Vec<Action>, change: &dyn Fn(&mut Config)| {
+            let mut new = config.clone();
+            change(&mut new);
+            actions.push(Action::Configure(new));
+        };
+        let x = area.x + 28.0;
+        let w = (area.w - 56.0).min(560.0);
+        self.gfx.push_clip(view);
+        self.clip = Some(view);
+        let mut y = view.y + 6.0 - scroll;
+
+        if self.recorder.current().is_some() {
+            let note = "La partida que se está grabando sigue con los ajustes anteriores.";
+            let r = Rect::new(x, y, w, 20.0);
+            self.gfx
+                .text(note, r, Font::Small, Align::Left, INK.alpha(0.75));
+            y += 34.0;
+        }
+
+        y = self.heading(x, y, w, "Resolución", "Nunca agranda la imagen del juego.");
+        let current = HEIGHTS.iter().position(|h| *h == config.max_height);
+        let names = ["Original", "1440p", "1080p", "720p"];
+        let r = Rect::new(x, y, w, 38.0);
+        if let Some(i) = self.segments(210, r, &names, current.unwrap_or(0)) {
+            set(actions, &|c| c.max_height = HEIGHTS[i]);
+        }
+        y += 66.0;
+
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Fotogramas por segundo",
+            "Con 120 el movimiento es más suave y los archivos pesan más.",
+        );
+        let current = FPS.iter().position(|f| *f == config.fps);
+        let r = Rect::new(x, y, w, 38.0);
+        if let Some(i) = self.segments(220, r, &["30", "60", "120"], current.unwrap_or(1)) {
+            set(actions, &|c| c.fps = FPS[i]);
+        }
+        y += 66.0;
+
+        let about = match config.mbps {
+            None => "Misma nitidez siempre. El peso varía según la acción.".to_owned(),
+            Some(mbps) => {
+                let size = format!("{:.1}", mbps as f32 * 0.225).replace('.', ",");
+                format!("{mbps} Mbps, unos {size} GB cada 30 minutos.")
+            }
+        };
+        y = self.heading(x, y, w, "Bitrate", &about);
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Automático", "Fijo"];
+        if let Some(i) = self.segments(230, r, &names, config.mbps.is_some() as usize) {
+            set(actions, &|c| {
+                c.mbps = (i == 1).then(|| c.mbps.unwrap_or(30))
+            });
+        }
+        y += 38.0;
+        if let Some(mbps) = config.mbps {
+            let slider = Rect::new(x + 8.0, y + 10.0, w - 16.0, 32.0);
+            let span = (MBPS.1 - MBPS.0) as f32;
+            let (at, moved) =
+                self.slider(240, Drag::Setting, slider, (mbps - MBPS.0) as f32 / span);
+            let value = MBPS.0 + (at * span).round() as u32;
+            if moved && value != mbps {
+                set(actions, &|c| c.mbps = Some(value));
+            }
+            y += 42.0;
+        }
+        y += 28.0;
+
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Sonido",
+            "Todo Windows incluye Discord, la música y las notificaciones.",
+        );
+        let current = SOUNDS.iter().position(|s| *s == config.sound);
+        let names = ["Solo el juego", "Todo Windows", "Sin sonido"];
+        let r = Rect::new(x, y, w, 38.0);
+        if let Some(i) = self.segments(250, r, &names, current.unwrap_or(0)) {
+            set(actions, &|c| c.sound = SOUNDS[i]);
+        }
+        y += 66.0;
+
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Micrófono",
+            "Tu voz se mezcla con el sonido de la partida.",
+        );
+        // An unplugged choice stays visible, so it is clear what is selected.
+        if let Some(chosen) = &config.microphone
+            && !chosen.id.is_empty()
+            && !devices.iter().any(|d| d.id == chosen.id)
+        {
+            devices.push(Device {
+                id: chosen.id.clone(),
+                name: format!("{} (desconectado)", chosen.name),
+            });
+        }
+        let default = match default_name {
+            Some(name) => format!("El de Windows: {name}"),
+            None => "El de Windows (no hay ninguno conectado)".to_owned(),
+        };
+        let choices = [
+            (None, "No grabar".to_owned()),
+            (Some(String::new()), default),
+        ];
+        let choices = choices
+            .into_iter()
+            .chain(devices.into_iter().map(|d| (Some(d.id), d.name)));
+        for (i, (id, name)) in choices.enumerate() {
+            let selected = config.microphone.as_ref().map(|m| &m.id) == id.as_ref();
+            let r = Rect::new(x, y, w, ROW - 4.0);
+            if self.choice(300 + 2 * i as u32, r, &name, selected) {
+                let device = id.map(|id| Device {
+                    id,
+                    name: name.clone(),
+                });
+                set(actions, &|c| c.microphone = device.clone());
+            }
+            y += ROW;
+        }
+        if config.microphone.is_some() {
+            y += 18.0;
+            let volume = config.microphone_volume;
+            y = self.heading(
+                x,
+                y,
+                w,
+                &format!("Volumen del micrófono: {volume} %"),
+                "Hablá como cuando jugás y subilo hasta que la barra llegue a la zona clara.",
+            );
+            self.draw_meter(Rect::new(x, y, w, 12.0), level * volume as f32 / 100.0);
+            let slider = Rect::new(x + 8.0, y + 20.0, w - 16.0, 32.0);
+            // Even steps to the ear: the middle is around 250 %.
+            let at = (volume as f32 / MAX_VOLUME as f32).sqrt();
+            let (at, moved) = self.slider(260, Drag::Microphone, slider, at);
+            let value = (at * at * MAX_VOLUME as f32 / 10.0).round() as u32 * 10;
+            if moved && value != volume {
+                set(actions, &|c| c.microphone_volume = value);
+            }
+            y += 56.0;
+        }
+        y += 24.0;
+        self.anims.insert(CONTENT, y + scroll - view.y);
+        self.clip = None;
+        self.gfx.pop_clip();
+
+        if limit > 0.0 {
+            let bar = Rect::new(
+                area.right() - 8.0,
+                view.y + scroll / content * view.h,
+                3.0,
+                (view.h / content * view.h).max(30.0),
+            );
+            self.gfx.round(bar, 1.5, INK.alpha(0.25));
+        }
+    }
+
+    fn heading(&self, x: f32, y: f32, w: f32, title: &str, detail: &str) -> f32 {
+        let at = |y: f32| Rect::new(x, y, w, 20.0);
+        self.gfx.text(title, at(y), Font::Strong, Align::Left, INK);
+        self.gfx.text(
+            detail,
+            at(y + 21.0),
+            Font::Small,
+            Align::Left,
+            INK.alpha(0.62),
+        );
+        y + 50.0
+    }
+
+    /// One choice out of a few. Returns the one just clicked.
+    fn segments(&mut self, id: u32, r: Rect, names: &[&str], current: usize) -> Option<usize> {
+        let cell = r.w / names.len() as f32;
+        let at = self.ease(id, current as f32, 18.0);
+        self.gfx.round(r, 11.0, INK.alpha(0.09));
+        let pill = Rect::new(r.x + 3.0 + at * cell, r.y + 3.0, cell - 6.0, r.h - 6.0);
+        self.gfx.round(pill, 8.5, INK.alpha(0.94));
+        let mut clicked = None;
+        for (i, name) in names.iter().enumerate() {
+            let part = Rect::new(r.x + i as f32 * cell, r.y, cell, r.h);
+            let hot = self.hot(part);
+            let glow = self.ease(id + 1 + i as u32, hot as u32 as f32, 16.0);
+            let under = (1.0 - (at - i as f32).abs()).clamp(0.0, 1.0);
+            let color = mix(INK.alpha(0.72 + 0.28 * glow), DARK, under);
+            self.gfx.text(name, part, Font::Body, Align::Center, color);
+            if hot && self.pressed && i != current {
+                clicked = Some(i);
+            }
+        }
+        clicked
+    }
+
+    /// What will be recorded: `level` already includes the volume.
+    fn draw_meter(&mut self, r: Rect, level: f32) {
+        let place = |level: f32| r.x + r.w * on_meter(level);
+        self.gfx.round(r, 6.0, INK.alpha(0.09));
+        // Peaks of clear speech, from -18 dB up to the limiter.
+        let (from, to) = (place(0.125), place(CEILING));
+        let good = Rect::new(from, r.y, to - from, r.h);
+        self.gfx.fill(good, INK.alpha(0.16));
+        let filled = Rect {
+            w: place(level.min(CEILING)) - r.x,
+            ..r
+        };
+        if filled.w > 2.0 {
+            // Red: the limiter is holding it back.
+            let color = if level > CEILING { RED } else { BLUE };
+            self.gfx.round(filled, 6.0, color);
+        }
+        self.animating = true;
+    }
+
+    fn slider(&mut self, id: u32, drag: Drag, r: Rect, value: f32) -> (f32, bool) {
+        let hot = self.hot(r.grow(8.0));
+        if hot && self.pressed {
+            self.drag = Some(drag);
+        }
+        let active = self.drag == Some(drag);
+        let value = if active {
+            ((self.mouse.0 - r.x) / r.w).clamp(0.0, 1.0)
+        } else {
+            value
+        };
+        let t = self.ease(id, (hot || active) as u32 as f32, 16.0);
+        let middle = r.center().1;
+        let track = Rect::new(r.x, middle - 2.0, r.w, 4.0);
+        self.gfx.round(track, 2.0, INK.alpha(0.2));
+        let filled = Rect {
+            w: r.w * value,
+            ..track
+        };
+        self.gfx.round(filled, 2.0, INK);
+        self.gfx
+            .circle((r.x + r.w * value, middle), 8.0 + 1.5 * t, INK);
+        (value, active)
+    }
+
+    fn choice(&mut self, id: u32, r: Rect, name: &str, selected: bool) -> bool {
+        let hot = self.hot(r);
+        let glow = self.ease(id, hot as u32 as f32, 16.0);
+        let on = self.ease(id + 1, selected as u32 as f32, 16.0);
+        self.gfx.round(r, 9.0, INK.alpha(0.06 * glow + 0.09 * on));
+        let center = (r.x + 19.0, r.center().1);
+        let ring = Rect::new(center.0 - 7.5, center.1 - 7.5, 15.0, 15.0);
+        self.gfx
+            .outline(ring, 7.5, 1.5, INK.alpha(0.45 + 0.55 * on));
+        self.gfx.circle(center, 4.0 * on, INK);
+        let text = Rect::new(r.x + 38.0, r.y, r.w - 48.0, r.h);
+        let color = INK.alpha(0.78 + 0.22 * on.max(glow));
+        self.gfx.text(name, text, Font::Body, Align::Left, color);
+        hot && self.pressed && !selected
+    }
+}
+
+/// Height of everything on the screen, for scrolling.
+const CONTENT: u32 = 2;
