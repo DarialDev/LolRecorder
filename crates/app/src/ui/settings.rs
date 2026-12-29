@@ -3,8 +3,9 @@
 use lolrec_engine::{CEILING, Device, Meter, Microphone, microphones};
 
 use super::{Action, App, BLUE, DT, Drag, HEADER, INK, RED, icon};
-use crate::config::{Config, FPS, HEIGHTS, MAX_VOLUME, MBPS, SOUNDS};
+use crate::config::{Config, FPS, HEIGHTS, MAX_VOLUME, MBPS, SOUNDS, SPACE};
 use crate::gfx::{Align, Color, Font, Rect};
+use crate::storage::{self, GB};
 
 const DARK: Color = Color(0.07, 0.07, 0.09, 1.0);
 const ROW: f32 = 40.0;
@@ -113,14 +114,20 @@ impl App {
         let mut y = view.y + 6.0 - scroll;
 
         if self.recorder.current().is_some() {
-            let note = "La partida que se está grabando sigue con los ajustes anteriores.";
+            let note = "Los cambios se aplican en la próxima partida.";
             let r = Rect::new(x, y, w, 20.0);
             self.gfx
                 .text(note, r, Font::Small, Align::Left, INK.alpha(0.75));
             y += 34.0;
         }
 
-        y = self.heading(x, y, w, "Resolución", "Nunca agranda la imagen del juego.");
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Resolución",
+            "Si el juego usa una menor, se graba en esa.",
+        );
         let current = HEIGHTS.iter().position(|h| *h == config.max_height);
         let names = ["Original", "1440p", "1080p", "720p"];
         let r = Rect::new(x, y, w, 38.0);
@@ -129,13 +136,7 @@ impl App {
         }
         y += 66.0;
 
-        y = self.heading(
-            x,
-            y,
-            w,
-            "Fotogramas por segundo",
-            "Con 120 el movimiento es más suave y los archivos pesan más.",
-        );
+        y = self.heading(x, y, w, "FPS", "");
         let current = FPS.iter().position(|f| *f == config.fps);
         let r = Rect::new(x, y, w, 38.0);
         if let Some(i) = self.segments(220, r, &["30", "60", "120"], current.unwrap_or(1)) {
@@ -144,10 +145,10 @@ impl App {
         y += 66.0;
 
         let about = match config.mbps {
-            None => "Misma nitidez siempre. El peso varía según la acción.".to_owned(),
+            None => "Calidad constante. El tamaño del archivo varía.".to_owned(),
             Some(mbps) => {
-                let size = format!("{:.1}", mbps as f32 * 0.225).replace('.', ",");
-                format!("{mbps} Mbps, unos {size} GB cada 30 minutos.")
+                let size = format!("{:.1}", mbps as f32 * 0.21).replace('.', ",");
+                format!("{mbps} Mbps, {size} GB cada 30 min aprox.")
             }
         };
         y = self.heading(x, y, w, "Bitrate", &about);
@@ -172,12 +173,35 @@ impl App {
         }
         y += 28.0;
 
+        let about = self.space_summary(config.max_space);
+        y = self.heading(x, y, w, "Espacio para grabaciones", &about);
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Sin límite", "Limitar"];
+        if let Some(i) = self.segments(290, r, &names, config.max_space.is_some() as usize) {
+            set(actions, &|c| {
+                c.max_space = (i == 1).then(|| c.max_space.unwrap_or(100))
+            });
+        }
+        y += 38.0;
+        if let Some(space) = config.max_space {
+            let slider = Rect::new(x + 8.0, y + 10.0, w - 16.0, 32.0);
+            let span = (SPACE.1 - SPACE.0) as f32;
+            let at = (space - SPACE.0) as f32 / span;
+            let (at, moved) = self.slider(295, Drag::Space, slider, at);
+            let value = SPACE.0 + (at * span / 10.0).round() as u32 * 10;
+            if moved && value != space {
+                set(actions, &|c| c.max_space = Some(value));
+            }
+            y += 42.0;
+        }
+        y += 28.0;
+
         y = self.heading(
             x,
             y,
             w,
             "Sonido",
-            "Todo Windows incluye Discord, la música y las notificaciones.",
+            "Todo Windows incluye Discord y la música.",
         );
         let current = SOUNDS.iter().position(|s| *s == config.sound);
         let names = ["Solo el juego", "Todo Windows", "Sin sonido"];
@@ -192,7 +216,7 @@ impl App {
             y,
             w,
             "Micrófono",
-            "Tu voz se mezcla con el sonido de la partida.",
+            "Se graba en la misma pista que el sonido.",
         );
         // An unplugged choice stays visible, so it is clear what is selected.
         if let Some(chosen) = &config.microphone
@@ -205,13 +229,10 @@ impl App {
             });
         }
         let default = match default_name {
-            Some(name) => format!("El de Windows: {name}"),
-            None => "El de Windows (no hay ninguno conectado)".to_owned(),
+            Some(name) => format!("Predeterminado: {name}"),
+            None => "Predeterminado (ninguno conectado)".to_owned(),
         };
-        let choices = [
-            (None, "No grabar".to_owned()),
-            (Some(String::new()), default),
-        ];
+        let choices = [(None, "Ninguno".to_owned()), (Some(String::new()), default)];
         let choices = choices
             .into_iter()
             .chain(devices.into_iter().map(|d| (Some(d.id), d.name)));
@@ -235,7 +256,7 @@ impl App {
                 y,
                 w,
                 &format!("Volumen del micrófono: {volume} %"),
-                "Hablá como cuando jugás y subilo hasta que la barra llegue a la zona clara.",
+                "Al hablar, la barra debería llegar a la zona clara.",
             );
             self.draw_meter(Rect::new(x, y, w, 12.0), level * volume as f32 / 100.0);
             let slider = Rect::new(x + 8.0, y + 20.0, w - 16.0, 32.0);
@@ -248,6 +269,23 @@ impl App {
             }
             y += 56.0;
         }
+        y += 28.0;
+
+        let about = self.update_summary();
+        y = self.heading(x, y, w, "Buscar actualizaciones", &about);
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Automáticamente", "Manualmente"];
+        if let Some(i) = self.segments(270, r, &names, !config.updates as usize) {
+            set(actions, &|c| c.updates = i == 0);
+        }
+        y += 50.0;
+        if let Some((name, action)) = self.update_step() {
+            let width = self.gfx.text_width(name, Font::Body) + 36.0;
+            if self.button(280, Rect::new(x, y, width, 34.0), name) {
+                actions.push(action);
+            }
+        }
+        y += 34.0;
         y += 24.0;
         self.anims.insert(CONTENT, y + scroll - view.y);
         self.clip = None;
@@ -264,9 +302,27 @@ impl App {
         }
     }
 
+    fn space_summary(&self, limit: Option<u32>) -> String {
+        let used = storage::total(&self.saved) as f64 / GB as f64;
+        let used = format!("{used:.1} GB en uso").replace('.', ",");
+        let Some(limit) = limit else {
+            return used;
+        };
+        // The next game takes up space too, so more may have to go.
+        let next = match storage::excess(&self.saved, limit as u64 * GB) {
+            0 => "Al llegar al límite se borran las partidas más viejas.".to_owned(),
+            1 => "Con la próxima partida se borra al menos la más vieja.".to_owned(),
+            n => format!("Con la próxima partida se borran al menos las {n} más viejas."),
+        };
+        format!("Máximo {limit} GB, {used}. {next}")
+    }
+
     fn heading(&self, x: f32, y: f32, w: f32, title: &str, detail: &str) -> f32 {
         let at = |y: f32| Rect::new(x, y, w, 20.0);
         self.gfx.text(title, at(y), Font::Strong, Align::Left, INK);
+        if detail.is_empty() {
+            return y + 29.0;
+        }
         self.gfx.text(
             detail,
             at(y + 21.0),

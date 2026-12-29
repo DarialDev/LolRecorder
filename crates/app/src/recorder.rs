@@ -13,7 +13,7 @@ use lolrec_engine::{Codec, Microphone, Report, Settings, Sound, record};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::{Config, data_folder};
-use crate::{Hwnd, WM_RECORDER, events};
+use crate::{Hwnd, WM_RECORDER, events, storage};
 
 /// `LOLREC_GAME` watches another program instead, to try things out.
 fn game() -> String {
@@ -145,6 +145,7 @@ impl Shared {
                 microphone_volume: config.microphone_volume as f32 / 100.0,
                 max_duration: None,
             };
+            let video = output.clone();
             let done = Arc::new(AtomicBool::new(false));
             let mut watcher = None;
             let result = std::fs::create_dir_all(&folder)
@@ -166,7 +167,17 @@ impl Shared {
             }
             self.current.lock().unwrap().take();
             match result {
-                Ok(report) => log(&name, &report.to_string()),
+                Ok(report) => {
+                    log(&name, &report.to_string());
+                    // As it is now: it may have changed during the game.
+                    let limit = self.config.lock().unwrap().max_space;
+                    if let Some(limit) = limit {
+                        let limit = limit as u64 * storage::GB;
+                        for old in storage::trim(&folder, limit, &video) {
+                            log(&old, "deleted to free up space");
+                        }
+                    }
+                }
                 Err(e) => {
                     log(&name, &format!("failed: {e:#}"));
                     *self.error.lock().unwrap() = Some(format!("{e:#}"));
@@ -190,9 +201,9 @@ fn missing(settings: &Settings, report: &Report) -> Option<&'static str> {
         sources.any(|a| (a.source == "microphone") == microphone && a.packets == 0)
     };
     if settings.microphone.is_some() && silent(true) {
-        Some("La última quedó sin micrófono")
+        Some("Última partida sin micrófono")
     } else if settings.sound != Sound::Off && silent(false) {
-        Some("La última quedó sin sonido")
+        Some("Última partida sin sonido")
     } else {
         None
     }

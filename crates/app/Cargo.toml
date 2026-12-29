@@ -8,10 +8,17 @@ license.workspace = true
 name = "LolRecorder"
 path = "src/main.rs"
 
+[features]
+# Takes updates from a server on this computer, to try them out. Never released.
+local-updates = []
+
+[build-dependencies]
+winresource = "0.1"
+
 [dependencies]
 anyhow = "1.0.105"
 serde_json = "1"
-lolrec-engine = { version = "0.1.0", path = "../engine" }
+lolrec-engine = { path = "../engine" }
 windows-core = "0.101.0"
 windows-numerics = "0.101.0"
 
@@ -32,6 +39,7 @@ features = [
     "Win32_Media_MediaFoundation",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_EnhancedStorage",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

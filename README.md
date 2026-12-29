@@ -1,102 +1,109 @@
+<div align="center">
+
+<img src="crates/app/icons/app.svg" width="96" alt="">
+
 # LolRecorder
 
-Grabador de partidas de League of Legends para Windows, ligero y escrito
-completamente en Rust. Detecta la partida, la graba y marca en la línea de
-tiempo lo que pasó: kills, muertes, asistencias, objetivos y torres.
+Graba tus partidas de League of Legends y encuentra cada jugada en segundos.
 
-Todo queda en tu disco: sin cuenta, sin nube y sin suscripción.
+**[Descargar para Windows](https://github.com/DarialDev/LolRecorder/releases/latest/download/LolRecorder-Setup.exe)**
 
-> **Estado:** en desarrollo. Por ahora solo se probó en una PC con Windows 11 y
-> una placa AMD (RX 6600). Falta probarlo con NVIDIA e Intel.
+Gratis, sin cuenta y sin anuncios.
 
-## Qué hace
+<img src="docs/partida.webp" alt="Una partida abierta en LolRecorder, con sus eventos en la línea de tiempo">
 
-- **Graba solo.** Empieza al abrirse la partida y termina cuando se cierra.
-- **Marca los eventos.** Los que están muy juntos se agrupan y se despliegan al
-  pasar el cursor. Un clic lleva al video 5 segundos antes.
-- **Captura y codifica en la placa de video**, para cargar poco el procesador.
-- **Graba el sonido que elijas:** solo el juego o todo Windows, con o sin
-  micrófono, y con control de volumen para tu voz.
-- **Se adapta a tu equipo:** resolución original, 1440p, 1080p o 720p; 30, 60 o
-  120 fps; calidad constante o bitrate fijo de 5 a 80 Mbps.
-- **Resiste cierres inesperados.** Si la grabación se corta, lo ya grabado se
-  puede reproducir.
-- **Interfaz nativa**, dibujada con Direct2D. No usa Electron ni WebView2.
+</div>
+
+## Se graba sola
+
+Empieza la partida y empieza la grabación. Termina la partida y el video ya está
+en la lista, con el campeón, el KDA y los eventos. No hay que acordarse de apretar
+nada.
+
+## Directo a la jugada
+
+<img src="docs/eventos.webp" alt="Línea de tiempo con kills, muertes, asistencias y objetivos">
+
+Kills, muertes, asistencias, dragones, barones y torres quedan marcados en la
+línea de tiempo. Un clic en el ícono lleva al video unos segundos antes, justo
+para ver cómo empezó la pelea. Los que pasan casi juntos se agrupan en un solo
+ícono, que se abre al pasar el cursor.
+
+## A gusto de cada uno
+
+<img src="docs/ajustes.webp" width="720" alt="Pantalla de ajustes">
+
+- Hasta 120 FPS, en la resolución del juego o en una menor para ahorrar espacio.
+- Solo el sonido del juego, o también Discord y la música.
+- Micrófono con volumen propio, para que la voz no quede tapada.
+- Límite de espacio en disco: al llenarse, se borran las partidas más viejas.
+
+## Liviana
+
+El instalador pesa menos de 3 MB. El video lo procesa la tarjeta gráfica, así
+que al procesador casi no le toca trabajo mientras se juega.
+
+Las partidas se guardan en la carpeta `Videos\LolRecorder` y no se suben a
+ningún lado.
 
 ## Instalación
 
-Todavía no hay un instalador, así que hay que compilarlo. Hace falta:
+1. Descargar
+   [LolRecorder-Setup.exe](https://github.com/DarialDev/LolRecorder/releases/latest/download/LolRecorder-Setup.exe)
+   y abrirlo.
+2. Si Windows muestra un aviso azul, elegir **Más información** y después
+   **Ejecutar de todas formas**. Aparece porque el instalador todavía no tiene
+   una firma digital, que es paga.
+3. Dejar la app abierta y jugar.
 
-- Windows 11
-- [Rust](https://rustup.rs) estable y las herramientas de C++ de Visual Studio
-- Una placa de video con codificación HEVC por hardware
-- Las *Extensiones de vídeo HEVC* de Microsoft Store, si Windows no reproduce
-  videos HEVC
+Cuando hay una versión nueva, la app avisa y se actualiza con un clic.
 
-```powershell
-git clone https://github.com/DarialDev/LolRecorder.git
-cd LolRecorder
-cargo build --release
-.\target\release\LolRecorder.exe
-```
+Funciona en Windows 11 con una tarjeta gráfica que grabe en HEVC, como casi
+todas las de los últimos años.
 
-## Uso
+## Preguntas frecuentes
 
-Dejá la app abierta y jugá. Las partidas se guardan en `Videos\LolRecorder` y,
-al terminar, aparecen en la lista. Los ajustes están en el engranaje y valen
-desde la próxima partida.
+**¿Me pueden banear por usarla?**
+La app graba la ventana del juego y lee los eventos de la
+[API que Riot ofrece](https://developer.riotgames.com/docs/lol#game-client-api)
+para eso. No modifica el juego ni lee su memoria. De todas formas, no es un
+programa oficial ni está aprobado por Riot.
 
-Con la configuración inicial, una partida de 30 minutos a 1440p y 60 fps ocupó
-entre 4 y 8 GB en las pruebas, según la acción.
+**¿Cuánto ocupa una partida?**
+Entre 4 y 8 GB cada 30 minutos a 1440p y 60 FPS. Bajar la resolución o el bitrate
+lo reduce bastante.
 
-Si tenés grabaciones de Ascent en `Videos\Ascent`, también aparecen en la lista.
+**¿Cómo evito que se borre una partida?**
+El límite de espacio viene apagado, así que por defecto no se borra ninguna. Con
+el límite activado, alcanza con cambiarle el nombre al archivo del video.
 
-| Tecla | Acción |
+**El video no se ve, ¿qué hago?**
+Suele faltar un componente de Windows: *Extensiones de vídeo HEVC*, en Microsoft
+Store.
+
+**¿Sirve con NVIDIA o Intel?**
+Debería, pero hasta ahora solo se probó con una AMD RX 6600. Si algo falla,
+[contarlo aquí](https://github.com/DarialDev/LolRecorder/issues) ayuda a
+arreglarlo.
+
+**¿Se pueden cortar clips?**
+Todavía no.
+
+## Atajos
+
+| Tecla | |
 |---|---|
-| `Espacio` o `K` | Reproducir o pausar |
-| `←` `→` | Retroceder o avanzar 5 segundos |
+| `Espacio` | Reproducir o pausar |
 | `J` `L` | Evento anterior o siguiente |
+| `←` `→` | 5 segundos atrás o adelante |
 | `↑` `↓` | Cambiar de partida |
-| `F` o `F11` | Pantalla completa |
+| `F` | Pantalla completa |
 | `M` | Silenciar |
 
-### Desde la terminal
+---
 
-`lolrec.exe` graba sin interfaz, útil para probar el motor:
+LolRecorder es software libre, con licencia [GPL-3.0](LICENSE). El código está
+explicado en [CONTRIBUTING.md](CONTRIBUTING.md) y los créditos de los íconos, en
+[LICENSES.md](crates/app/icons/LICENSES.md).
 
-```powershell
-.\target\release\lolrec.exe --wait -o partida.mp4
-.\target\release\lolrec.exe --help
-```
-
-## Limitaciones
-
-- Si cambiás la resolución durante la partida, la imagen se estira.
-- El micrófono se mezcla con el sonido de la partida, no va en una pista aparte.
-- Los eventos se toman mientras jugás: las grabaciones hechas con otros
-  programas no tienen marcas.
-- Todavía no se pueden recortar clips.
-
-## Cómo está organizado
-
-| Carpeta | Contenido |
-|---|---|
-| `crates/engine` | Captura, codificación, audio y archivo MP4 |
-| `crates/app` | La aplicación: grabación automática, biblioteca, reproductor y ajustes |
-| `crates/cli` | El grabador para la terminal |
-
-Los eventos salen de la
-[Live Client Data API](https://developer.riotgames.com/docs/lol#game-client-api)
-de Riot, que el juego ofrece en tu propia PC. LolRecorder no lee ni modifica la
-memoria del juego.
-
-Para correr las pruebas: `cargo test --workspace`.
-
-## Licencia
-
-[GPL-3.0 o posterior](LICENSE). Los íconos de eventos son de Material Design
-Icons y Font Awesome; los créditos están en
-[`crates/app/icons/LICENSES.md`](crates/app/icons/LICENSES.md).
-
-LolRecorder es un proyecto independiente: no está afiliado a Riot Games ni
-cuenta con su respaldo. League of Legends es una marca de Riot Games, Inc.
+No está afiliado a Riot Games. League of Legends es una marca de Riot Games, Inc.

@@ -1,2 +1,13 @@
 /target
+
+# Recordings
 *.mp4
+
+# Editors and tools
+.vscode/
+.idea/
+.claude/
+
+# Windows
+Thumbs.db
+desktop.ini

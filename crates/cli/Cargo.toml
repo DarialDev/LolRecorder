@@ -8,7 +8,7 @@ license.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.5.4"
-lolrec-engine = { version = "0.1.0", path = "../engine" }
+lolrec-engine = { path = "../engine" }
 
 [[bin]]
 name = "lolrec"

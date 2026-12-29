@@ -1,7 +1,6 @@
 //! What happened in a game and when, from the API that League of Legends
 //! serves on this computer while a game is running. Saved next to the video.
 
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
@@ -9,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use windows::Win32::Networking::WinHttp::*;
-use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::http::{Client, Server};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -281,7 +280,9 @@ impl Tracker {
 /// Follows the game in progress and writes its events beside `video` as they
 /// happen, until `done`. `started` is the video's first instant.
 pub fn watch(video: &Path, started: Instant, done: &AtomicBool) {
-    let Ok(client) = Client::new() else { return };
+    let Ok(client) = Client::new("127.0.0.1", 2999, Server::Game) else {
+        return;
+    };
     let mut tracker = Tracker::default();
     let mut round = 0;
     while !done.load(Relaxed) {
@@ -301,13 +302,13 @@ pub fn watch(video: &Path, started: Instant, done: &AtomicBool) {
 /// Returns whether anything changed.
 fn poll(client: &Client, tracker: &mut Tracker, started: Instant, full: bool) -> Result<bool> {
     let before = started.elapsed().as_secs_f64();
-    let stats = client.get("gamestats")?;
+    let stats = ask(client, "gamestats")?;
     let after = started.elapsed().as_secs_f64();
     let game_time = stats["gameTime"].as_f64().context("no game time")?;
     // Measured every time, so pauses do not shift later events.
     let offset = (before + after) / 2.0 - game_time;
 
-    let events = client.get("eventdata")?;
+    let events = ask(client, "eventdata")?;
     let fresh: Vec<&Value> = events["Events"]
         .as_array()
         .into_iter()
@@ -318,8 +319,8 @@ fn poll(client: &Client, tracker: &mut Tracker, started: Instant, full: bool) ->
         return Ok(false);
     }
     let old = tracker.game.clone();
-    let active = client.get("activeplayername")?;
-    tracker.set_players(&client.get("playerlist")?, text(&active));
+    let active = ask(client, "activeplayername")?;
+    tracker.set_players(&ask(client, "playerlist")?, text(&active));
     if tracker.me.is_none() {
         bail!("spectating or still loading");
     }
@@ -330,100 +331,10 @@ fn poll(client: &Client, tracker: &mut Tracker, started: Instant, full: bool) ->
     Ok(tracker.game != old)
 }
 
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(raw: *mut c_void) -> Result<Self> {
-        if raw.is_null() {
-            return Err(windows::core::Error::from_thread().into());
-        }
-        Ok(Self(raw))
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { _ = WinHttpCloseHandle(self.0) };
-    }
-}
-
-/// Talks only to the game on this computer.
-struct Client {
-    connection: Handle,
-    _session: Handle,
-}
-
-impl Client {
-    fn new() -> Result<Self> {
-        unsafe {
-            let session = Handle::new(WinHttpOpen(
-                w!("LolRecorder"),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            ))?;
-            WinHttpSetTimeouts(session.0, 500, 500, 1000, 1000)?;
-            let connection = Handle::new(WinHttpConnect(session.0, w!("127.0.0.1"), 2999, 0))?;
-            Ok(Self {
-                connection,
-                _session: session,
-            })
-        }
-    }
-
-    fn get(&self, what: &str) -> Result<Value> {
-        unsafe {
-            let request = Handle::new(WinHttpOpenRequest(
-                self.connection.0,
-                w!("GET"),
-                &HSTRING::from(format!("/liveclientdata/{what}")),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            ))?;
-            // The game signs its own certificate, and this never leaves the PC.
-            let trust = SECURITY_FLAG_IGNORE_UNKNOWN_CA
-                | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-            WinHttpSetOption(
-                Some(request.0),
-                WINHTTP_OPTION_SECURITY_FLAGS,
-                Some(&trust.to_ne_bytes()),
-            )?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-            let (mut status, mut size) = (0u32, 4u32);
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&raw mut status).cast()),
-                &mut size,
-                std::ptr::null_mut(),
-            )?;
-            if status != 200 {
-                bail!("{what}: HTTP {status}");
-            }
-            let mut body = Vec::new();
-            loop {
-                let (mut chunk, mut read) = ([0u8; 16 * 1024], 0);
-                WinHttpReadData(
-                    request.0,
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len() as u32,
-                    &mut read,
-                )?;
-                if read == 0 {
-                    break;
-                }
-                body.extend_from_slice(&chunk[..read as usize]);
-            }
-            Ok(serde_json::from_slice(&body)?)
-        }
-    }
+/// Asks the game on this computer.
+fn ask(client: &Client, what: &str) -> Result<Value> {
+    let body = client.get(&format!("/liveclientdata/{what}"), |_| ())?;
+    Ok(serde_json::from_slice(&body)?)
 }
 
 #[cfg(test)]

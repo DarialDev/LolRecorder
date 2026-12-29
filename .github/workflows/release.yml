@@ -1,0 +1,32 @@
+# Publishes the installer when a version tag, such as v0.1.1, is pushed.
+# Installed copies offer that release to their users as an update.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "The tag is $env:GITHUB_REF_NAME but the version is $version" }
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build the installer
+        shell: pwsh
+        run: ./installer/build.ps1
+      # Stays a draft until the file is there, so nobody is offered half a release.
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME target/installer/LolRecorder-Setup.exe --verify-tag --generate-notes --title "LolRecorder $env:GITHUB_REF_NAME"

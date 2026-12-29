@@ -9,6 +9,8 @@ pub const FPS: [u32; 3] = [30, 60, 120];
 pub const HEIGHTS: [Option<u32>; 4] = [None, Some(1440), Some(1080), Some(720)];
 pub const SOUNDS: [Sound; 3] = [Sound::Game, Sound::System, Sound::Off];
 pub const MBPS: (u32, u32) = (5, 80);
+/// Space for recordings, in GB.
+pub const SPACE: (u32, u32) = (10, 500);
 /// Highest microphone volume, in percent.
 pub const MAX_VOLUME: u32 = 1000;
 
@@ -25,6 +27,10 @@ pub struct Config {
     pub fps: u32,
     /// `None` for constant quality.
     pub mbps: Option<u32>,
+    /// Most space for recordings, in GB. The oldest are deleted to stay below.
+    pub max_space: Option<u32>,
+    /// Ask GitHub for new versions.
+    pub updates: bool,
 }
 
 impl Default for Config {
@@ -37,6 +43,8 @@ impl Default for Config {
             max_height: None,
             fps: 60,
             mbps: None,
+            max_space: None,
+            updates: true,
         }
     }
 }
@@ -74,6 +82,8 @@ impl Config {
             "max_height": self.max_height,
             "fps": self.fps,
             "mbps": self.mbps,
+            "max_space": self.max_space,
+            "updates": self.updates,
         });
         format!("{value:#}")
     }
@@ -101,6 +111,8 @@ impl Config {
                 .filter(|f| FPS.contains(f))
                 .unwrap_or(default.fps),
             mbps: number("mbps").map(|m| m.clamp(MBPS.0, MBPS.1)),
+            max_space: number("max_space").map(|s| s.clamp(SPACE.0, SPACE.1)),
+            updates: v["updates"].as_bool().unwrap_or(default.updates),
         }
     }
 }
@@ -122,6 +134,8 @@ mod tests {
             max_height: Some(1080),
             fps: 120,
             mbps: Some(25),
+            max_space: Some(120),
+            updates: false,
         };
         assert_eq!(Config::parse(&config.to_text()), config);
         assert_eq!(Config::parse("{broken"), Config::default());

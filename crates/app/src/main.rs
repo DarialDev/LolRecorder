@@ -4,10 +4,13 @@
 mod config;
 mod events;
 mod gfx;
+mod http;
 mod library;
 mod player;
 mod recorder;
+mod storage;
 mod ui;
+mod update;
 
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
@@ -32,13 +35,14 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use ui::{App, CAPTION, Command, Key, TITLE_BAR};
 
 pub const WM_PLAYER: u32 = WM_APP;
 pub const WM_WAKE: u32 = WM_APP + 1;
 pub const WM_RECORDER: u32 = WM_APP + 2;
+pub const WM_UPDATE: u32 = WM_APP + 3;
 const CLOCK_TIMER: usize = 1;
 const MOVE_TIMER: usize = 2;
 
@@ -65,7 +69,7 @@ static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     if let Err(e) = run() {
-        let text = HSTRING::from(format!("LolRecorder no pudo continuar.\n\n{e:#}"));
+        let text = HSTRING::from(format!("LolRecorder se cerró por un error.\n\n{e:#}"));
         unsafe { MessageBoxW(None, &text, w!("LolRecorder"), MB_ICONERROR) };
     }
 }
@@ -94,7 +98,11 @@ fn run() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
 
-        let videos = videos_folder()?;
+        // `LOLREC_VIDEOS` keeps tests away from the user's recordings.
+        let videos = match std::env::var_os("LOLREC_VIDEOS") {
+            Some(folder) => folder.into(),
+            None => videos_folder()?,
+        };
         // Our own recordings always come first in `folders`; games recorded
         // earlier with Ascent and any folder given as argument join the list.
         let mut folders = vec![videos.join("LolRecorder"), videos.join("Ascent")];
@@ -178,6 +186,8 @@ unsafe fn create_window(title: &str) -> Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // The number that `build.rs` gives the icon.
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
             lpszClassName: w!("LolRecorder"),
             ..Default::default()
         };
@@ -326,6 +336,9 @@ unsafe extern "system" fn window_proc(
             }
             WM_TIMER => {
                 with_app(|app| {
+                    if wparam.0 == CLOCK_TIMER {
+                        app.look_for_updates();
+                    }
                     if wparam.0 == MOVE_TIMER {
                         _ = step(app);
                     } else if app.recording() || app.fullscreen {
@@ -409,6 +422,12 @@ unsafe extern "system" fn window_proc(
                 with_app(|app| app.recording_changed());
                 return LRESULT(0);
             }
+            WM_UPDATE => {
+                if with_app(|app| app.update_changed()).unwrap_or(false) {
+                    execute(hwnd, Command::Install);
+                }
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -433,6 +452,11 @@ unsafe fn execute(hwnd: HWND, command: Command) {
             }
             Command::Close => _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)),
             Command::Fullscreen => toggle_fullscreen(hwnd),
+            Command::Install => {
+                if with_app(|app| app.install()).unwrap_or(false) {
+                    execute(hwnd, Command::Close);
+                }
+            }
             Command::Reveal => {
                 if let Some(path) = with_app(|app| app.selected_path()).flatten() {
                     _ = std::process::Command::new("explorer.exe")

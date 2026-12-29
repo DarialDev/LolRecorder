@@ -2,6 +2,7 @@
 
 mod marks;
 mod settings;
+mod updates;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,6 +19,8 @@ use crate::gfx::{Align, Color, Font, Gfx, Picture, Rect};
 use crate::library::{DetailMap, Moment, News, Recording, Workers, scan};
 use crate::player::Player;
 use crate::recorder::Recorder;
+use crate::storage::{Saved, saved};
+use crate::update::Updater;
 
 const SIDEBAR: f32 = 296.0;
 const ROW: f32 = 84.0;
@@ -65,6 +68,7 @@ enum Drag {
     /// The bitrate.
     Setting,
     Microphone,
+    Space,
 }
 
 /// What the window itself has to do.
@@ -75,6 +79,8 @@ pub enum Command {
     Close,
     Fullscreen,
     Reveal,
+    /// Hands over to the installer of a new version.
+    Install,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +97,9 @@ enum Action {
     Settings,
     Configure(Config),
     StopRecording,
+    CheckUpdates,
+    /// Whatever comes next to get the new version.
+    Update,
 }
 
 pub enum Key {
@@ -111,10 +120,14 @@ pub struct App {
     pub player: Player,
     recorder: Recorder,
     workers: Workers,
+    updater: Updater,
+    last_check: Option<Instant>,
     folders: Vec<PathBuf>,
     /// The file being recorded, to notice when it is done.
     in_progress: Option<PathBuf>,
     items: Vec<Recording>,
+    /// What counts towards the space limit.
+    saved: Vec<Saved>,
     details: DetailMap,
     requested: HashMap<PathBuf, ()>,
     selected: Option<usize>,
@@ -162,7 +175,10 @@ impl App {
             player,
             recorder: Recorder::start(folders[0].clone(), config.clone(), Hwnd(hwnd)),
             workers: Workers::start(Hwnd(hwnd)),
+            updater: Updater::new(Hwnd(hwnd)),
+            last_check: None,
             items: Vec::new(),
+            saved: Vec::new(),
             folders,
             in_progress: None,
             details: HashMap::new(),
@@ -205,6 +221,7 @@ impl App {
         let recording = self.recorder.current().map(|(path, _)| path);
         let selected = self.selected.map(|i| self.items[i].path.clone());
         self.items = scan(&self.folders, recording.as_deref());
+        self.saved = saved(&self.folders[0], recording.as_deref());
         self.selected = selected.and_then(|p| self.items.iter().position(|r| r.path == p));
         self.dirty = true;
     }
@@ -221,6 +238,10 @@ impl App {
         {
             self.open(index);
             self.scroll_to = 0.0;
+        }
+        // The one on screen may have been deleted to free up space.
+        if self.selected.is_none() && !self.items.is_empty() {
+            self.open(0);
         }
     }
 
@@ -330,7 +351,7 @@ impl App {
     pub fn mouse_up(&mut self) {
         match self.drag.take() {
             Some(Drag::Seek) => self.player.seek(self.drag_time, true),
-            Some(Drag::Setting | Drag::Microphone) => _ = self.config.save(),
+            Some(Drag::Setting | Drag::Microphone | Drag::Space) => _ = self.config.save(),
             _ => {}
         }
         self.dirty = true;
@@ -400,7 +421,7 @@ impl App {
     }
 
     fn reveal_row(&mut self, index: usize) {
-        let height = self.gfx_height() - HEADER - FOOTER;
+        let height = self.gfx_height() - HEADER - self.footer();
         let today = Moment::now();
         let top = self
             .rows(&today)
@@ -552,6 +573,7 @@ impl App {
                     if self.player.playing() {
                         self.player.toggle();
                     }
+                    self.refresh();
                     self.settings = Some(settings::Settings::open());
                 }
             }
@@ -564,6 +586,8 @@ impl App {
                 }
             }
             Action::StopRecording => self.recorder.stop(),
+            Action::CheckUpdates => self.updater.check(),
+            Action::Update => self.update(),
         }
     }
 
@@ -606,7 +630,7 @@ impl App {
             actions.push(Action::Settings);
         }
 
-        let list = Rect::new(0.0, HEADER, SIDEBAR, h - HEADER - FOOTER);
+        let list = Rect::new(0.0, HEADER, SIDEBAR, h - HEADER - self.footer());
         let today = Moment::now();
         let rows: Vec<_> = self.rows(&today).collect();
         let total = rows.last().map_or(0.0, |r| r.1 + ROW) + 8.0;
@@ -622,7 +646,7 @@ impl App {
         if rows.is_empty() {
             let r = Rect::new(20.0, HEADER + 4.0, SIDEBAR - 40.0, 24.0);
             self.gfx.text(
-                "Todavía no hay partidas",
+                "No hay partidas",
                 r,
                 Font::Body,
                 Align::Left,
@@ -696,6 +720,7 @@ impl App {
             let t = self.ease(20, (self.mouse.0 < SIDEBAR) as u32 as f32, 8.0);
             self.gfx.round(bar, 1.5, INK.alpha(0.25 * t));
         }
+        self.draw_update(h, actions);
         self.draw_status(h, actions);
     }
 
@@ -730,12 +755,10 @@ impl App {
         }
         let on = self.config.auto;
         let (title, detail) = match (self.recorder.error(), on) {
-            (Some(_), _) => ("No se pudo grabar", "Se reintenta en la próxima partida"),
+            (Some(_), _) => ("Error al grabar", "Se reintenta en la próxima partida"),
             (None, true) => (
                 "Grabación automática",
-                self.recorder
-                    .warning()
-                    .unwrap_or("Empieza al abrir una partida"),
+                self.recorder.warning().unwrap_or("Esperando una partida"),
             ),
             (None, false) => ("Grabación automática", "Desactivada"),
         };
@@ -762,13 +785,13 @@ impl App {
             let (cx, cy) = area.center();
             let line = |y: f32| Rect::new(cx - 260.0, cy + y, 520.0, 34.0);
             self.gfx.text(
-                "Listo para tu próxima partida",
+                "No hay partidas grabadas",
                 line(-34.0),
                 Font::Title,
                 Align::Center,
                 INK,
             );
-            let hint = "Abrí League of Legends y jugá. La grabación empieza y termina sola.";
+            let hint = "Las partidas de League of Legends se graban solas y aparecen aquí.";
             self.gfx
                 .text(hint, line(4.0), Font::Body, Align::Center, INK.alpha(0.65));
             return;
@@ -830,7 +853,7 @@ impl App {
 
     fn draw_video(&mut self, r: Rect, radius: f32, actions: &mut Vec<Action>) {
         if self.player.failed {
-            let text = "Windows no pudo abrir este video";
+            let text = "No se pudo abrir el video";
             self.gfx
                 .text(text, r, Font::Body, Align::Center, INK.alpha(0.7));
             return;
