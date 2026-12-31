@@ -1,6 +1,10 @@
 //! The whole interface: state, layout and drawing, immediate-mode style.
 
+mod clips;
+mod details;
+mod list;
 mod marks;
+mod menu;
 mod settings;
 mod updates;
 
@@ -11,19 +15,21 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 
 use anyhow::Result;
+use lolrec_engine::Export;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 use crate::changelog::Entry;
 use crate::config::{Config, data_folder};
-use crate::events::Mark;
+use crate::game::Mark;
 use crate::gfx::{Align, Color, Font, Gfx, Picture, Rect};
+use crate::hotkeys::{self, Hotkey};
 use crate::library::{DetailMap, Moment, News, Recording, Workers, scan};
 use crate::player::Player;
 use crate::recorder::Recorder;
 use crate::storage::{Saved, saved};
 use crate::update::Updater;
-use crate::{Hwnd, startup};
+use crate::{Hwnd, clips::folder as clips_folder, files, startup};
 
 const SIDEBAR: f32 = 296.0;
 const ROW: f32 = 84.0;
@@ -43,8 +49,6 @@ const BLUE: Color = Color(0.4, 0.75, 1.0, 1.0);
 const GOLD: Color = Color(1.0, 0.79, 0.35, 1.0);
 /// Height of the lane of event marks above the timeline.
 const LANE: f32 = 32.0;
-/// Jumping to an event starts this much earlier, to see it coming.
-const LEAD_IN: f64 = 5.0;
 
 mod icon {
     pub const PLAY: &str = "\u{F5B0}";
@@ -62,11 +66,27 @@ mod icon {
     pub const CLOSE: &str = "\u{E8BB}";
     pub const SETTINGS: &str = "\u{E713}";
     pub const LEAVE: &str = "\u{E72B}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const CANCEL: &str = "\u{E711}";
+    pub const MORE: &str = "\u{E712}";
+    pub const DETAILS: &str = "\u{E9D2}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const STAR: &str = "\u{E734}";
+    pub const STARRED: &str = "\u{E735}";
+    pub const RENAME: &str = "\u{E8AC}";
+    pub const JOIN: &str = "\u{E8B2}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const SHARE: &str = "\u{E72D}";
+    pub const PHONE: &str = "\u{E8EA}";
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     Seek,
+    /// The ends of the piece to save as a clip.
+    Start,
+    End,
     Volume,
     /// The bitrate.
     Setting,
@@ -75,13 +95,14 @@ enum Drag {
 }
 
 /// What the window itself has to do.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Minimize,
     Maximize,
     Close,
     Fullscreen,
-    Reveal,
+    /// Shows a file in its folder.
+    Reveal(PathBuf),
     /// Hands over to the installer of a new version.
     Install,
 }
@@ -100,6 +121,32 @@ enum Action {
     Settings,
     Configure(Config),
     StopRecording,
+    /// Records the game that is open.
+    RecordNow,
+    /// Opens the menu of a video at a point.
+    Menu(PathBuf, (f32, f32)),
+    /// Closes the menu or the question in front.
+    Dismiss,
+    Ask(menu::Dialog),
+    /// Does what the question in front was about.
+    Accept,
+    Favorite(PathBuf, bool),
+    Montage(PathBuf),
+    Copy(PathBuf),
+    Share(PathBuf, Export),
+    CancelShare,
+    /// Whether the search box takes the keys.
+    Searching(bool),
+    ClearSearch,
+    Panel,
+    Curve(usize),
+    /// Starts choosing a piece of the video, or gives up.
+    Trim,
+    MoveEnd(Drag, f64),
+    SaveClip,
+    ShowClip(PathBuf),
+    /// Between games and clips.
+    SwitchList,
     CheckUpdates,
     DismissNews,
     Tab(usize),
@@ -118,6 +165,14 @@ pub enum Key {
     Mute,
     Previous,
     Next,
+    Cut,
+    In,
+    Out,
+    Enter,
+    FrameBack,
+    FrameForward,
+    Delete,
+    Search,
 }
 
 pub struct App {
@@ -131,6 +186,24 @@ pub struct App {
     /// The file being recorded, to notice when it is done.
     in_progress: Option<PathBuf>,
     items: Vec<Recording>,
+    /// Which of them fit what is being searched.
+    found: Vec<bool>,
+    search: String,
+    searching: bool,
+    menu: Option<menu::Menu>,
+    dialog: Option<menu::Dialog>,
+    /// Stops the copy being made to share.
+    sharing: Option<(Export, Arc<AtomicBool>)>,
+    /// Pictures from Riot; `None` while they load.
+    /// Along with when they were last asked for.
+    icons: HashMap<String, (Option<ID2D1Bitmap1>, Instant)>,
+    /// The details next to the video: where they are and how far down.
+    panel_area: Option<Rect>,
+    panel_scroll: f32,
+    panel_scroll_to: f32,
+    curve: usize,
+    /// Buttons in the strip that otherwise drags the window.
+    strip: Vec<Rect>,
     /// What counts towards the space limit.
     saved: Vec<Saved>,
     details: DetailMap,
@@ -145,8 +218,11 @@ pub struct App {
     shown_levels: Vec<f32>,
     pub mouse: (f32, f32),
     pressed: bool,
+    right_pressed: bool,
     drag: Option<Drag>,
     drag_time: f64,
+    /// Where the mouse was when that was worked out.
+    drag_at: f32,
     scroll: f32,
     scroll_to: f32,
     anims: HashMap<u32, f32>,
@@ -177,6 +253,19 @@ pub struct App {
     /// In the order of `marks::PICTURES`.
     pictures: Vec<Picture>,
     settings: Option<settings::Settings>,
+    /// The list shows clips instead of games.
+    clips: bool,
+    /// What was open in the other list.
+    other_list: Option<PathBuf>,
+    trim: Option<clips::Trim>,
+    /// Part of the video that the timeline shows while cutting a clip.
+    window: (f64, f64),
+    /// Part that it shows right now, in between while it changes.
+    span: (f64, f64),
+    toast: Option<clips::Toast>,
+    toast_area: Option<Rect>,
+    /// Keys for the game that another program has.
+    busy_keys: [bool; 2],
     /// Only this part of the window reacts to the mouse.
     clip: Option<Rect>,
 }
@@ -198,6 +287,18 @@ impl App {
             updater: Updater::new(Hwnd(hwnd)),
             last_check: None,
             items: Vec::new(),
+            found: Vec::new(),
+            search: String::new(),
+            searching: false,
+            menu: None,
+            dialog: None,
+            sharing: None,
+            icons: HashMap::new(),
+            panel_area: None,
+            panel_scroll: 0.0,
+            panel_scroll_to: 0.0,
+            curve: 0,
+            strip: Vec::new(),
             saved: Vec::new(),
             folders,
             in_progress: None,
@@ -211,8 +312,10 @@ impl App {
             shown_levels: Vec::new(),
             mouse: (-1.0, -1.0),
             pressed: false,
+            right_pressed: false,
             drag: None,
             drag_time: 0.0,
+            drag_at: -1.0,
             scroll: 0.0,
             scroll_to: 0.0,
             anims: HashMap::new(),
@@ -234,6 +337,14 @@ impl App {
             next_popover: None,
             pictures,
             settings: None,
+            clips: false,
+            other_list: None,
+            trim: None,
+            window: (0.0, 0.0),
+            span: (0.0, 0.0),
+            toast: None,
+            toast_area: None,
+            busy_keys: [false; 2],
             clip: None,
         };
         app.refresh();
@@ -267,6 +378,11 @@ impl App {
         self.hidden = true;
         // Also stops listening to the microphone.
         self.settings = None;
+        self.trim = None;
+        self.toast = None;
+        self.menu = None;
+        self.dialog = None;
+        self.searching = false;
         self.selected = None;
         self.popover = None;
         self.cover = None;
@@ -286,8 +402,11 @@ impl App {
         if !std::mem::take(&mut self.hidden) {
             return;
         }
-        self.refresh();
         let finished = self.finished.take();
+        if let Some(finished) = &finished {
+            self.clips = self.recorder.only_clips(finished);
+        }
+        self.refresh();
         let index = finished.and_then(|p| self.items.iter().position(|r| r.path == p));
         if !self.items.is_empty() {
             self.open(index.unwrap_or(0));
@@ -298,34 +417,62 @@ impl App {
     pub fn refresh(&mut self) {
         let recording = self.recorder.current().map(|(path, _)| path);
         let selected = self.selected.map(|i| self.items[i].path.clone());
-        self.items = scan(&self.folders, recording.as_deref());
+        self.items = match self.clips {
+            true => scan(&[clips_folder(&self.folders[0])], None),
+            false => scan(&self.folders, recording.as_deref()),
+        };
         self.saved = saved(&self.folders[0], recording.as_deref());
         self.selected = selected.and_then(|p| self.items.iter().position(|r| r.path == p));
+        self.filter();
         self.dirty = true;
     }
 
-    /// A recording started or ended. A finished game opens by itself, unless
-    /// something else is being watched.
+    /// A recording started or ended, or the results of one arrived. A finished
+    /// game opens by itself, unless something else is being watched.
     pub fn recording_changed(&mut self) {
-        self.refresh();
+        self.take_hotkeys();
         let now = self.recorder.current().map(|(path, _)| path);
-        let done = std::mem::replace(&mut self.in_progress, now);
+        let before = std::mem::replace(&mut self.in_progress, now);
+        let done = before.filter(|b| self.in_progress.as_ref() != Some(b));
+        let idle = !self.player.playing() && self.settings.is_none() && self.trim.is_none();
+        let only_clips = done.as_ref().is_some_and(|d| self.recorder.only_clips(d));
+        // One that failed may not have left anything to show.
+        let left = only_clips || done.as_ref().is_some_and(|d| d.exists());
+        if left && idle && !self.hidden {
+            self.clips = only_clips;
+        }
+        self.refresh();
         if self.hidden {
             self.finished = done.or(self.finished.take());
             return;
         }
         if let Some(done) = done
-            && !self.player.playing()
-            && self.settings.is_none()
+            && idle
             && let Some(index) = self.items.iter().position(|r| r.path == done)
         {
             self.open(index);
+            self.scroll_to = 0.0;
+        }
+        if only_clips && idle && !self.items.is_empty() {
+            self.selected = None;
+            self.open(0);
             self.scroll_to = 0.0;
         }
         // The one on screen may have been deleted to free up space.
         if self.selected.is_none() && !self.items.is_empty() {
             self.open(0);
         }
+    }
+
+    /// Takes the keys that work during a game while there is one.
+    fn take_hotkeys(&mut self) {
+        let recording = self.recorder.current().is_some();
+        self.busy_keys = hotkeys::take(self.gfx.hwnd, &self.config, recording);
+    }
+
+    /// One of those keys was pressed. Returns whether it did something.
+    pub fn hotkey(&self, key: Hotkey) -> bool {
+        self.recorder.press(key)
     }
 
     pub fn recording(&self) -> bool {
@@ -336,7 +483,14 @@ impl App {
     pub fn widget_at(&self, at: (f32, f32)) -> bool {
         let button = |(x, y): (f32, f32)| Rect::new(x - 18.0, y - 18.0, 36.0, 36.0).contains(at);
         let main = Rect::new(SIDEBAR, 0.0, 0.0, 0.0);
-        button(GEAR) || self.settings.is_some() && button(Self::back_button(main))
+        let names = self.list_names();
+        names.iter().any(|(_, r)| r.contains(at))
+            || button(GEAR)
+            || self.strip.iter().any(|r| r.contains(at))
+            // They cover everything.
+            || self.menu.is_some()
+            || self.dialog.is_some()
+            || self.settings.is_some() && button(Self::back_button(main))
     }
 
     fn marks(&self) -> &[Mark] {
@@ -355,12 +509,14 @@ impl App {
         }
         self.selected = Some(index);
         self.popover = None;
+        self.trim = None;
+        self.anims.insert(ZOOM, 0.0);
         self.levels.clear();
         self.cover = None;
         self.started = false;
         let item = &self.items[index];
         self.player.open(&item.path.to_string_lossy());
-        self.workers.request_info(&item.path, COVER);
+        self.workers.request_info(&item.path, COVER, true);
         self.workers.request_wave(item);
         self.dirty = true;
     }
@@ -377,6 +533,7 @@ impl App {
             }
             self.dirty = true;
         }
+        self.watch_trim();
         Ok(self.player.busy())
     }
 
@@ -385,10 +542,13 @@ impl App {
             match news {
                 News::Info {
                     path,
-                    thumb: Some(t),
+                    cover: true,
+                    thumb,
                     ..
-                } if t.width > COVER as u32 / 2 => {
-                    if self.selected_path().as_ref() == Some(&path) {
+                } => {
+                    if let Some(t) = thumb
+                        && self.selected_path().as_ref() == Some(&path)
+                    {
                         self.cover = self.gfx.bitmap(t.width, t.height, &t.pixels).ok();
                         self.glow_steps = 40;
                     }
@@ -397,11 +557,34 @@ impl App {
                     path,
                     seconds,
                     thumb,
+                    ..
                 } => {
                     let details = self.details.entry(path).or_default();
                     details.seconds = seconds;
                     details.thumb =
                         thumb.and_then(|t| self.gfx.bitmap(t.width, t.height, &t.pixels).ok());
+                }
+                News::Clip(saved) => self.clip_saved(saved),
+                News::Deleted(path, result) => {
+                    match result {
+                        Ok(()) => {}
+                        Err(e) if e.is::<files::NoBin>() => {
+                            let see = Action::Window(Command::Reveal(path));
+                            self.say("No cabe en la Papelera", Some(("Abrir carpeta", see)));
+                        }
+                        Err(_) => self.say(
+                            "No se pudo borrar. Quizás otro programa lo está usando.",
+                            None,
+                        ),
+                    }
+                    self.refresh();
+                }
+                News::Sharing(part) => self.share_progress(part),
+                News::Shared(result) => self.shared(result),
+                News::Icon { name, picture } => {
+                    let bitmap =
+                        picture.and_then(|p| self.gfx.bitmap(p.width, p.height, &p.pixels).ok());
+                    self.icons.insert(name, (bitmap, Instant::now()));
                 }
                 News::Wave { path, levels } => {
                     if self.selected_path().as_ref() == Some(&path) {
@@ -416,7 +599,9 @@ impl App {
     // ---- Input ----
 
     pub fn mouse_move(&mut self, at: (f32, f32)) {
-        if at != self.mouse {
+        // Leaving the window does not move what is being dragged.
+        let left = at.0 < 0.0 && at.1 < 0.0 && self.drag.is_some();
+        if at != self.mouse && !left {
             self.mouse = at;
             self.last_move = Instant::now();
             self.dirty = true;
@@ -431,9 +616,19 @@ impl App {
         Ok(std::mem::take(&mut self.commands))
     }
 
+    pub fn right_down(&mut self) {
+        self.right_pressed = true;
+        _ = self.draw();
+        self.right_pressed = false;
+    }
+
     pub fn mouse_up(&mut self) {
         match self.drag.take() {
             Some(Drag::Seek) => self.player.seek(self.drag_time, true),
+            Some(Drag::Start | Drag::End) => {
+                self.player.seek(self.drag_time, true);
+                self.fit_trim();
+            }
             Some(Drag::Setting | Drag::Microphone | Drag::Space) => _ = self.config.save(),
             _ => {}
         }
@@ -441,7 +636,12 @@ impl App {
     }
 
     pub fn wheel(&mut self, notches: f32) {
-        if self.mouse.0 < SIDEBAR && !self.fullscreen {
+        if self.menu.is_some() || self.dialog.is_some() {
+            return;
+        }
+        if self.panel_area.is_some_and(|r| r.contains(self.mouse)) {
+            self.panel_scroll_to -= notches * 90.0;
+        } else if self.mouse.0 < SIDEBAR && !self.fullscreen {
             self.scroll_to -= notches * ROW * 1.5;
         } else if let Some(settings) = &mut self.settings {
             settings.scroll_to -= notches * 90.0;
@@ -460,9 +660,29 @@ impl App {
             }
             return None;
         }
-        let step = |app: &mut Self, d: isize| {
-            let index = app.selected.map_or(0, |i| i.saturating_add_signed(d));
-            if index < app.items.len() {
+        if self.menu.is_some() || self.dialog.is_some() {
+            match key {
+                Key::Escape => self.run(Action::Dismiss),
+                Key::Enter if self.dialog.is_some() => self.run(Action::Accept),
+                _ => {}
+            }
+            return None;
+        }
+        if self.searching && matches!(key, Key::Escape | Key::Enter) {
+            if matches!(key, Key::Escape) {
+                self.run(Action::ClearSearch);
+            }
+            self.searching = false;
+            return None;
+        }
+        let step = |app: &mut Self, forward: bool| {
+            let mut found = (0..app.items.len()).filter(|i| app.found[*i]);
+            let index = match (app.selected, forward) {
+                (None, _) => found.next(),
+                (Some(now), true) => found.find(|i| *i > now),
+                (Some(now), false) => found.take_while(|i| *i < now).last(),
+            };
+            if let Some(index) = index {
                 app.open(index);
                 app.reveal_row(index);
             }
@@ -475,20 +695,39 @@ impl App {
         }
         self.started |= matches!(
             key,
-            Key::Space | Key::Left | Key::Right | Key::Previous | Key::Next
+            Key::Space
+                | Key::Left
+                | Key::Right
+                | Key::Previous
+                | Key::Next
+                | Key::FrameBack
+                | Key::FrameForward
         );
         match key {
-            Key::Space => self.player.toggle(),
+            Key::Space => self.toggle(),
             Key::Left => self.player.seek(self.player.time() - 5.0, true),
             Key::Right => self.player.seek(self.player.time() + 5.0, true),
-            Key::Up => step(self, -1),
-            Key::Down => step(self, 1),
+            Key::Up => step(self, false),
+            Key::Down => step(self, true),
+            Key::FrameBack => self.player.step(false),
+            Key::FrameForward => self.player.step(true),
+            Key::Search if !self.fullscreen => self.searching = true,
+            Key::Delete if !self.fullscreen => {
+                if let Some(path) = self.selected_path() {
+                    self.run(Action::Ask(menu::Dialog::Delete(path)));
+                }
+            }
             Key::Mute => self.player.toggle_mute(),
             Key::Previous => self.jump(false),
             Key::Next => self.jump(true),
             Key::Full => return Some(Command::Fullscreen),
+            Key::Cut if self.trim.is_none() => self.start_trim(),
+            Key::In => self.trim_here(Drag::Start),
+            Key::Out => self.trim_here(Drag::End),
+            Key::Enter => self.save_clip(),
+            Key::Escape if self.trim.is_some() => self.trim = None,
             Key::Escape if self.fullscreen => return Some(Command::Fullscreen),
-            Key::Escape => {}
+            Key::Escape | Key::Cut | Key::Search | Key::Delete => {}
         }
         None
     }
@@ -498,11 +737,11 @@ impl App {
         // Where we would be after jumping to an event, with room to press the
         // key again before playback moves past it.
         let now = self.player.time();
-        let mut starts = self.marks().iter().map(|m| (m.time - LEAD_IN).max(0.0));
+        let starts = self.marks().iter().map(Mark::lead_in);
         let target = if forward {
-            starts.find(|t| *t > now + 0.5)
+            starts.filter(|t| *t > now + 0.5).min_by(f64::total_cmp)
         } else {
-            starts.rfind(|t| *t < now - 2.0)
+            starts.filter(|t| *t < now - 2.0).max_by(f64::total_cmp)
         };
         if let Some(time) = target {
             self.player.seek(time, true);
@@ -510,7 +749,7 @@ impl App {
     }
 
     fn reveal_row(&mut self, index: usize) {
-        let height = self.gfx_height() - HEADER - self.footer();
+        let height = self.gfx_height() - LIST - self.footer();
         let today = Moment::now();
         let top = self
             .rows(&today)
@@ -531,13 +770,16 @@ impl App {
         today: &'a Moment,
     ) -> impl Iterator<Item = (usize, f32, Option<String>)> + 'a {
         let mut y = 0.0;
-        self.items.iter().enumerate().map(move |(i, item)| {
-            let previous = i.checked_sub(1).map(|p| &self.items[p]);
+        let mut previous: Option<&Recording> = None;
+        let found = self.items.iter().enumerate();
+        let found = found.filter(|(i, _)| self.found[*i]);
+        found.map(move |(i, item)| {
             let new_day = match (previous.map(|p| p.start), item.start) {
                 (None, _) => true,
                 (Some(Some(a)), Some(b)) => !a.same_day(&b),
                 (Some(a), b) => a.is_some() != b.is_some(),
             };
+            previous = Some(item);
             let heading = new_day.then(|| {
                 item.start
                     .map_or_else(|| "Otros videos".to_owned(), |s| s.day_label(today))
@@ -576,6 +818,7 @@ impl App {
             && r.contains(self.mouse)
             && self.clip.is_none_or(|c| c.contains(self.mouse))
             && !self.on_popover()
+            && !self.on_toast()
     }
 
     fn icon_button(&mut self, id: u32, glyph: &str, center: (f32, f32), size: f32) -> bool {
@@ -614,7 +857,10 @@ impl App {
         self.anims.insert(HEIGHT, h);
         let mut actions = Vec::new();
         let window = Rect::new(0.0, 0.0, w, h);
-        self.covered = !self.news.is_empty();
+        let in_front = self.menu.is_some() || self.dialog.is_some();
+        self.covered = !self.news.is_empty() || in_front;
+        self.panel_area = None;
+        self.strip.clear();
         if self.fullscreen {
             self.gfx.fill(window, Color::BLACK);
             self.draw_fullscreen(window, &mut actions);
@@ -629,7 +875,12 @@ impl App {
                 self.draw_main(main, &mut actions);
             }
             if std::mem::take(&mut self.covered) {
-                self.draw_news(window, &mut actions);
+                if !self.news.is_empty() {
+                    self.draw_news(window, &mut actions);
+                } else {
+                    self.draw_menu(window, &mut actions);
+                    self.draw_dialog(window, &mut actions);
+                }
             }
             self.draw_caption(w, &mut actions);
         }
@@ -651,12 +902,29 @@ impl App {
     fn run(&mut self, action: Action) {
         self.started |= matches!(action, Action::Toggle | Action::Skip(_) | Action::Seek(..));
         match action {
-            Action::Window(command) => self.commands.push(command),
+            Action::Window(command) => {
+                self.menu = None;
+                self.commands.push(command);
+            }
             Action::Open(index) => {
                 self.settings = None;
                 self.open(index);
             }
-            Action::Toggle => self.player.toggle(),
+            Action::Toggle => self.toggle(),
+            Action::Trim => match self.trim {
+                Some(_) => self.trim = None,
+                None => self.start_trim(),
+            },
+            Action::MoveEnd(end, time) => {
+                self.drag_time = self.move_end(end, time);
+                self.player.seek(self.drag_time, false);
+            }
+            Action::SaveClip => self.save_clip(),
+            Action::ShowClip(path) => self.show_clip(path),
+            Action::SwitchList => {
+                self.settings = None;
+                self.switch_list();
+            }
             Action::Skip(d) => self.player.seek(self.player.time() + d, true),
             Action::Seek(time, exact) => self.player.seek(time, exact),
             Action::Volume(v) => self.player.set_volume(v),
@@ -668,6 +936,7 @@ impl App {
                         self.player.toggle();
                     }
                     self.refresh();
+                    self.take_hotkeys();
                     self.settings = Some(settings::Settings::open());
                 }
             }
@@ -678,12 +947,44 @@ impl App {
                 }
                 self.config = config;
                 self.recorder.configure(self.config.clone());
+                self.take_hotkeys();
                 // While dragging a slider, `mouse_up` saves.
                 if self.drag.is_none() {
                     _ = self.config.save();
                 }
             }
             Action::StopRecording => self.recorder.stop(),
+            Action::RecordNow => self.recorder.record_now(),
+            Action::Menu(path, at) => self.open_menu(path, at),
+            Action::Dismiss => (self.menu, self.dialog) = (None, None),
+            Action::Ask(dialog) => (self.menu, self.dialog) = (None, Some(dialog)),
+            Action::Accept => self.accept(),
+            Action::Favorite(path, on) => {
+                self.menu = None;
+                self.annotate(&path, |g| g.favorite = on);
+            }
+            Action::Montage(path) => self.montage(path),
+            Action::Copy(path) => self.copy(&path),
+            Action::Share(path, options) => self.share(path, options),
+            Action::CancelShare => {
+                if let Some((_, cancel)) = &self.sharing {
+                    cancel.store(true, Relaxed);
+                }
+            }
+            Action::Searching(on) => self.searching = on,
+            Action::ClearSearch => {
+                self.search.clear();
+                self.filter();
+            }
+            Action::Panel => {
+                self.panel_scroll_to = 0.0;
+                let panel = !self.config.panel;
+                self.run(Action::Configure(Config {
+                    panel,
+                    ..self.config.clone()
+                }));
+            }
+            Action::Curve(which) => self.curve = which,
             Action::CheckUpdates => self.updater.check(),
             Action::DismissNews => self.dismiss_news(),
             Action::Tab(tab) => {
@@ -728,14 +1029,13 @@ impl App {
     fn draw_sidebar(&mut self, h: f32, actions: &mut Vec<Action>) {
         self.gfx
             .fill(Rect::new(0.0, 0.0, SIDEBAR, h), Color::BLACK.alpha(0.24));
-        let header = Rect::new(20.0, 14.0, SIDEBAR - 40.0, 44.0);
-        self.gfx
-            .text("Partidas", header, Font::Title, Align::Left, INK);
+        self.draw_list_names(actions);
+        self.draw_search(actions);
         if self.icon_button(21, icon::SETTINGS, GEAR, 36.0) {
             actions.push(Action::Settings);
         }
 
-        let list = Rect::new(0.0, HEADER, SIDEBAR, h - HEADER - self.footer());
+        let list = Rect::new(0.0, LIST, SIDEBAR, h - LIST - self.footer());
         let today = Moment::now();
         let rows: Vec<_> = self.rows(&today).collect();
         let total = rows.last().map_or(0.0, |r| r.1 + ROW) + 8.0;
@@ -749,14 +1049,14 @@ impl App {
         }
 
         if rows.is_empty() {
-            let r = Rect::new(20.0, HEADER + 4.0, SIDEBAR - 40.0, 24.0);
-            self.gfx.text(
-                "No hay partidas",
-                r,
-                Font::Body,
-                Align::Left,
-                INK.alpha(0.6),
-            );
+            let r = Rect::new(20.0, LIST + 6.0, SIDEBAR - 40.0, 24.0);
+            let text = match self.clips {
+                _ if !self.items.is_empty() => "Sin resultados",
+                true => "No hay clips",
+                false => "No hay partidas",
+            };
+            self.gfx
+                .text(text, r, Font::Body, Align::Left, INK.alpha(0.6));
         }
         // Hover needs the easing table, so resolve it before drawing clipped.
         let mut visible = Vec::new();
@@ -774,9 +1074,12 @@ impl App {
                 actions.push(Action::Open(index));
             }
             let path = &self.items[index].path;
+            if hot && self.right_pressed {
+                actions.push(Action::Menu(path.clone(), self.mouse));
+            }
             if !self.requested.contains_key(path) {
                 self.workers
-                    .request_info(path, (112.0 * self.gfx.scale * 1.25) as i32);
+                    .request_info(path, (112.0 * self.gfx.scale * 1.25) as i32, false);
                 self.requested.insert(path.clone(), ());
             }
             visible.push((index, r, heading, glow, on));
@@ -797,7 +1100,19 @@ impl App {
                     g.image(thumb, image, 7.0, 0.82 + 0.18 * glow.max(on));
                 }
                 let text = Rect::new(image.right() + 14.0, r.y + 17.0, 134.0, 22.0);
-                let title = item.start.map_or_else(|| item.name.clone(), |s| s.clock());
+                if item.game.as_ref().is_some_and(|g| g.favorite) {
+                    let star = Rect::new(image.x + 4.0, image.y + 4.0, 20.0, 20.0);
+                    g.round(star, 10.0, Color(0.07, 0.07, 0.09, 0.8));
+                    g.text(icon::STARRED, star, Font::IconSmall, Align::Center, GOLD);
+                }
+                let game = item.game.as_ref();
+                let given = game.map_or("", |g| &g.title);
+                let title = match (&item.minute, item.start) {
+                    _ if !given.is_empty() => given.to_owned(),
+                    (Some(minute), _) => format!("Minuto {minute}"),
+                    (None, Some(start)) => start.clock(),
+                    (None, None) => item.name.clone(),
+                };
                 g.text(&title, text, Font::Strong, Align::Left, INK);
                 let length = details.map_or(0.0, |d| d.seconds);
                 if length > 0.0 {
@@ -806,9 +1121,13 @@ impl App {
                         ..text
                     };
                     let champion = item.game.as_ref().map_or("", |g| &g.champion);
+                    let length = match self.clips {
+                        true => clock(length),
+                        false => spoken(length),
+                    };
                     let line = match champion {
-                        "" => spoken(length),
-                        _ => format!("{champion}, {}", spoken(length)),
+                        "" => length,
+                        _ => format!("{champion}, {length}"),
                     };
                     g.text(&line, below, Font::Small, Align::Left, INK.alpha(0.6));
                 }
@@ -858,6 +1177,28 @@ impl App {
             }
             return;
         }
+        if self.recorder.idle_game() {
+            let width = 78.0;
+            let r = Rect::new(area.right() - width, area.y + 22.0, width, 32.0);
+            self.gfx.text(
+                "Partida abierta",
+                line(18.0),
+                Font::Strong,
+                Align::Left,
+                INK,
+            );
+            let below = Rect {
+                w: area.w - width - 8.0,
+                ..line(39.0)
+            };
+            let text = "No se está grabando";
+            self.gfx
+                .text(text, below, Font::Small, Align::Left, INK.alpha(0.6));
+            if self.pill(32, r, "Grabar", Font::Body, true) {
+                actions.push(Action::RecordNow);
+            }
+            return;
+        }
         let on = self.config.auto;
         let (title, detail) = match (self.recorder.error(), on) {
             (Some(_), _) => ("Error al grabar", "Se reintenta en la próxima partida"),
@@ -889,24 +1230,41 @@ impl App {
         let Some(index) = self.selected else {
             let (cx, cy) = area.center();
             let line = |y: f32| Rect::new(cx - 260.0, cy + y, 520.0, 34.0);
-            self.gfx.text(
-                "No hay partidas grabadas",
-                line(-34.0),
-                Font::Title,
-                Align::Center,
-                INK,
-            );
-            let hint = "Las partidas de League of Legends se graban solas y aparecen aquí.";
+            let (title, hint) = match self.clips {
+                true => (
+                    "Todavía no hay clips",
+                    "Con una partida abierta, la tecla C corta un clip.",
+                ),
+                false => (
+                    "No hay partidas grabadas",
+                    "Las partidas de League of Legends se graban solas y aparecen aquí.",
+                ),
+            };
+            self.gfx
+                .text(title, line(-34.0), Font::Title, Align::Center, INK);
             self.gfx
                 .text(hint, line(4.0), Font::Body, Align::Center, INK.alpha(0.65));
             return;
         };
         let item = &self.items[index];
+        let given = item.game.as_ref().map_or("", |g| &g.title);
         let (title, detail) = match item.start {
-            Some(s) => (s.day_label(&Moment::now()), s.clock()),
+            Some(s) => {
+                let minute = item.minute.as_ref();
+                let minute = minute.map_or(String::new(), |m| format!(", minuto {m}"));
+                let (day, hour) = (s.day_label(&Moment::now()), s.clock() + &minute);
+                match given {
+                    "" => (day, hour),
+                    _ => (given.to_owned(), format!("{day}, {hour}")),
+                }
+            }
+            None if !given.is_empty() => (given.to_owned(), String::new()),
             None => (item.name.clone(), String::new()),
         };
-        let summary = item.game.as_ref().map(|g| {
+        let path = item.path.clone();
+        // There are only bookmarks when the game told nothing.
+        let known = item.game.as_ref().filter(|g| !g.champion.is_empty());
+        let summary = known.map(|g| {
             let (k, d, a) = g.score;
             let result = match g.won {
                 Some(true) => ("Victoria", BLUE),
@@ -916,6 +1274,11 @@ impl App {
             (format!("{} {k}/{d}/{a}", g.champion), result)
         });
         let lane = if self.marks().is_empty() { 0.0 } else { LANE };
+        let strip = self.draw_strip(area, &path, actions);
+        let area = match self.draw_panel(area, actions) {
+            Some(rest) => rest,
+            None => return,
+        };
 
         let inner = Rect::new(area.x + 28.0, 0.0, area.w - 56.0, area.h);
         let space = Rect::new(inner.x, 60.0, inner.w, area.h - 60.0 - 156.0 - lane);
@@ -923,21 +1286,28 @@ impl App {
         let video = space.fit(aspect);
 
         let title_width = self.gfx.text_width(&title, Font::Strong);
-        let heading = Rect::new(video.x, 20.0, (title_width + 2.0).min(video.w), 24.0);
+        let room = strip - 12.0 - video.x;
+        let heading = Rect::new(video.x, 20.0, (title_width + 2.0).min(room), 24.0);
         self.gfx
             .text(&title, heading, Font::Strong, Align::Left, INK);
-        let after = Rect::new(heading.right() + 10.0, 20.0, 120.0, 24.0);
-        self.gfx
-            .text(&detail, after, Font::Body, Align::Left, INK.alpha(0.6));
+        let detail_width = self.gfx.text_width(&detail, Font::Body) + 2.0;
+        let after = Rect::new(heading.right() + 10.0, 20.0, detail_width, 24.0);
+        if after.right() < strip {
+            self.gfx
+                .text(&detail, after, Font::Body, Align::Left, INK.alpha(0.6));
+        }
 
         if let Some((summary, (result, color))) = summary {
-            let mut x = after.x + self.gfx.text_width(&detail, Font::Body) + 22.0;
+            let mut x = after.right() + 20.0;
             for (text, font, color) in [
                 (summary.as_str(), Font::Strong, INK),
                 (result, Font::Strong, color),
             ] {
                 let width = self.gfx.text_width(text, font);
                 let r = Rect::new(x, 20.0, width + 2.0, 24.0);
+                if r.right() > strip {
+                    break;
+                }
                 self.gfx.text(text, r, font, Align::Left, color);
                 x = r.right() + 12.0;
             }
@@ -947,6 +1317,7 @@ impl App {
         self.gfx.round(video, 12.0, Color(0.03, 0.03, 0.04, 1.0));
         self.draw_video(video, 12.0, actions);
         self.gfx.outline(video, 12.0, 1.0, INK.alpha(0.07));
+        self.draw_toast(video, actions);
 
         let width = video.w.max(460.0).min(inner.w);
         let x = inner.x + (inner.w - width) / 2.0;
@@ -993,26 +1364,39 @@ impl App {
     /// The game's loudness over time: team fights stand out at a glance.
     fn draw_timeline(&mut self, r: Rect, actions: &mut Vec<Action>) {
         let duration = self.player.duration();
+        self.update_span(duration);
+        let (from, to) = self.span;
         let hot = self.hot(r) && duration > 0.0;
         let under = ((self.mouse.0 - r.x) / r.w).clamp(0.0, 1.0);
-        if hot && self.pressed {
+        let under_time = from + under as f64 * (to - from);
+        if self.pressed
+            && let Some(end) = self.end_at(r)
+        {
+            self.drag = Some(end);
+        } else if hot && self.pressed {
             self.drag = Some(Drag::Seek);
         }
-        if self.drag == Some(Drag::Seek) {
-            let time = under as f64 * duration;
-            if (time - self.drag_time).abs() > 0.05 || self.pressed {
-                self.drag_time = time;
-                actions.push(Action::Seek(time, false));
+        if let Some(drag) = self.seeking() {
+            // An end of a clip stops where the video allows, not at the mouse.
+            let moved = (self.mouse.0 - self.drag_at).abs() > 0.5;
+            if moved || self.pressed {
+                self.drag_at = self.mouse.0;
+                if drag == Drag::Seek {
+                    self.drag_time = under_time;
+                    actions.push(Action::Seek(under_time, false));
+                } else {
+                    actions.push(Action::MoveEnd(drag, under_time));
+                }
             }
         }
-        let dragging = self.drag == Some(Drag::Seek);
+        let dragging = self.seeking().is_some();
         let time = if dragging {
             self.drag_time
         } else {
             self.player.time()
         };
-        let done = if duration > 0.0 {
-            (time / duration) as f32
+        let done = if to > from {
+            ((time - from) / (to - from)) as f32
         } else {
             0.0
         };
@@ -1034,13 +1418,14 @@ impl App {
         let step = r.w / count as f32;
         let middle = r.center().1;
         for i in 0..count {
-            let from = i * 400 / count;
-            let to = ((i + 1) * 400 / count).clamp(from + 1, 400);
-            let peak = self.shown_levels[from..to]
-                .iter()
-                .copied()
-                .fold(0.0, f32::max);
             let at = (i as f32 + 0.5) / count as f32;
+            let time = |part: f64| from + (to - from) * part / count as f64;
+            let level = |time: f64| (time / duration.max(0.1) * 400.0).clamp(0.0, 400.0);
+            let (first, last) = (level(time(i as f64)), level(time(i as f64 + 1.0)));
+            let peak = loudest(&self.shown_levels, first as f32, last as f32);
+            let now = time(i as f64 + 0.5);
+            let outside = |t: &clips::Trim| now < t.start || now > t.end;
+            let outside = self.trim.as_ref().is_some_and(outside);
             let height = 3.0 + peak * (r.h - 12.0) * (0.9 + 0.1 * lift);
             let bar = Rect::new(
                 r.x + at * r.w - step * 0.3,
@@ -1048,7 +1433,9 @@ impl App {
                 step * 0.6,
                 height,
             );
-            let alpha = if at <= done {
+            let alpha = if outside {
+                0.14
+            } else if at <= done {
                 0.95
             } else if (hot || dragging) && at <= under {
                 0.5
@@ -1057,12 +1444,15 @@ impl App {
             };
             self.gfx.round(bar, step * 0.3, INK.alpha(alpha));
         }
-        let head = r.x + done * r.w;
-        let line = Rect::new(head - 1.0, r.y - 2.0 * lift, 2.0, r.h + 4.0 * lift);
-        self.gfx.round(line, 1.0, INK);
+        self.draw_piece(r);
+        if (0.0..=1.0).contains(&done) {
+            let head = r.x + done * r.w;
+            let line = Rect::new(head - 1.0, r.y - 2.0 * lift, 2.0, r.h + 4.0 * lift);
+            self.gfx.round(line, 1.0, INK);
+        }
 
         if lift > 0.01 && (hot || dragging) {
-            let label = clock(under as f64 * duration);
+            let label = clock(if dragging { time } else { under_time });
             let width = self.gfx.text_width(&label, Font::Small) + 18.0;
             let x = (r.x + under * r.w - width / 2.0).clamp(r.x, r.right() - width);
             let lane = if self.marks().is_empty() { 0.0 } else { LANE };
@@ -1074,9 +1464,36 @@ impl App {
         }
     }
 
+    /// The timeline zooms in to choose a clip.
+    fn update_span(&mut self, duration: f64) {
+        let zoom = self.ease(ZOOM, self.trim.is_some() as u32 as f32, 12.0) as f64;
+        if zoom == 0.0 {
+            // Next time it opens there right away.
+            self.anims.remove(&WINDOW_START);
+            self.anims.remove(&WINDOW_END);
+            self.span = (0.0, duration);
+            return;
+        }
+        let from = self.ease(WINDOW_START, self.window.0 as f32, 14.0) as f64;
+        let to = self.ease(WINDOW_END, self.window.1 as f32, 14.0) as f64;
+        self.span = (from * zoom, duration + (to - duration) * zoom);
+    }
+
+    /// Where a moment of the video is on the timeline.
+    fn place(&self, time: f64, r: Rect) -> f32 {
+        let (from, to) = self.span;
+        r.x + ((time - from) / (to - from).max(0.001)) as f32 * r.w
+    }
+
+    /// What is being dragged along the timeline.
+    fn seeking(&self) -> Option<Drag> {
+        let timeline = |d: &Drag| matches!(d, Drag::Seek | Drag::Start | Drag::End);
+        self.drag.filter(timeline)
+    }
+
     fn draw_controls(&mut self, r: Rect, actions: &mut Vec<Action>) {
         let (cx, cy) = r.center();
-        let now = if self.drag == Some(Drag::Seek) {
+        let now = if self.seeking().is_some() {
             self.drag_time
         } else {
             self.player.time()
@@ -1093,8 +1510,11 @@ impl App {
             Align::Left,
             INK,
         );
-        let total = format!("/ {}", clock(self.player.duration()));
-        let after = Rect::new(r.x + width + 7.0, r.y, 100.0, r.h);
+        let total = match &self.trim {
+            Some(trim) => format!("Clip de {}", clock(trim.end - trim.start)),
+            None => format!("/ {}", clock(self.player.duration())),
+        };
+        let after = Rect::new(r.x + width + 7.0, r.y, 120.0, r.h);
         self.gfx
             .text(&total, after, Font::Body, Align::Left, INK.alpha(0.55));
 
@@ -1129,6 +1549,9 @@ impl App {
             actions.push(Action::Skip(30.0));
         }
 
+        if self.trim.is_some() {
+            return self.draw_trim_controls(r, actions);
+        }
         let glyph = if self.fullscreen {
             icon::WINDOW
         } else {
@@ -1138,9 +1561,13 @@ impl App {
             actions.push(Action::Window(Command::Fullscreen));
         }
         if self.icon_button(64, icon::FOLDER, (r.right() - 58.0, cy), 38.0) {
-            actions.push(Action::Window(Command::Reveal));
+            let shown = self.selected_path().map(Command::Reveal);
+            actions.extend(shown.map(Action::Window));
         }
-        let speed = Rect::new(r.right() - 126.0, cy - 17.0, 44.0, 34.0);
+        if self.icon_button(68, icon::CUT, (r.right() - 98.0, cy), 38.0) {
+            actions.push(Action::Trim);
+        }
+        let speed = Rect::new(r.right() - 166.0, cy - 17.0, 44.0, 34.0);
         let hot = self.hot(speed);
         let t = self.ease(65, hot as u32 as f32, 16.0);
         self.gfx.round(speed, 17.0, INK.alpha(0.12 * t));
@@ -1152,10 +1579,10 @@ impl App {
         }
 
         // The slider only fits on wider windows; the wheel works everywhere.
-        if r.w < 620.0 {
+        if r.w < 700.0 {
             return;
         }
-        let slider = Rect::new(r.right() - 214.0, cy - 14.0, 76.0, 28.0);
+        let slider = Rect::new(r.right() - 254.0, cy - 14.0, 76.0, 28.0);
         let volume = self.player.volume();
         let glyph = if volume > 0.0 {
             icon::VOLUME
@@ -1193,7 +1620,7 @@ impl App {
         let near = self.last_move.elapsed().as_secs_f32() < 2.0;
         let lane = if self.marks().is_empty() { 0.0 } else { LANE };
         // An open list stays while it is being read.
-        let busy = self.drag.is_some() || self.popover.is_some();
+        let busy = self.drag.is_some() || self.popover.is_some() || self.trim.is_some();
         let show = near || busy || !self.player.playing();
         let t = self.ease(70, show as u32 as f32, 10.0);
         let panel = Rect::new(
@@ -1206,6 +1633,8 @@ impl App {
         let pressed = self.pressed;
         self.pressed &= !over;
         self.draw_video(window.fit(aspect), 0.0, actions);
+        self.pressed = pressed;
+        self.draw_toast(window, actions);
         self.pressed = pressed && over;
         if t > 0.02 {
             self.gfx
@@ -1223,11 +1652,31 @@ impl App {
     }
 }
 
+/// Where the list of videos starts, under the search box.
+const LIST: f32 = HEADER + 38.0;
+
 /// Centre of the settings button.
 const GEAR: (f32, f32) = (SIDEBAR - 34.0, 36.0);
 
 const DT: u32 = 0;
 const HEIGHT: u32 = 1;
+/// How far the timeline is zoomed in, and to which part.
+const ZOOM: u32 = 3;
+const WINDOW_START: u32 = 4;
+const WINDOW_END: u32 = 5;
+
+/// Loudness between two positions in `levels`, in between its values when they
+/// are close together.
+fn loudest(levels: &[f32], from: f32, to: f32) -> f32 {
+    if to - from >= 1.0 {
+        let range = from as usize..(to as usize).min(levels.len());
+        return levels[range].iter().copied().fold(0.0, f32::max);
+    }
+    let at = ((from + to) / 2.0 - 0.5).clamp(0.0, levels.len() as f32 - 1.0);
+    let (left, part) = (at as usize, at.fract());
+    let right = (left + 1).min(levels.len() - 1);
+    levels[left] + (levels[right] - levels[left]) * part
+}
 
 fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -1248,6 +1697,15 @@ fn spoken(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_levels_at_any_zoom() {
+        let levels = [0.0, 1.0, 0.5, 0.0];
+        assert_eq!(loudest(&levels, 0.0, 2.0), 1.0);
+        assert_eq!(loudest(&levels, 2.0, 4.0), 0.5);
+        assert_eq!(loudest(&levels, 0.9, 1.1), 0.5);
+        assert_eq!(loudest(&levels, 3.9, 4.0), 0.0);
+    }
 
     #[test]
     fn formats_times() {

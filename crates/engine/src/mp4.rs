@@ -28,22 +28,24 @@ pub enum Media {
 
 pub struct Track {
     pub media: Media,
+    /// For video editors to tell tracks apart.
+    pub name: String,
     pub timescale: u32,
     /// Encoder delay to skip at the start, in timescale units.
     pub priming: u32,
 }
 
 #[derive(Clone, Copy)]
-struct Sample {
-    size: u32,
-    duration: u32,
-    key: bool,
+pub struct Sample {
+    pub size: u32,
+    pub duration: u32,
+    pub key: bool,
 }
 
 /// Samples of one track stored contiguously in the file.
-struct Chunk {
-    offset: u64,
-    samples: u32,
+pub struct Chunk {
+    pub offset: u64,
+    pub samples: u32,
 }
 
 struct Pending {
@@ -69,8 +71,8 @@ pub struct Muxer<W> {
     sequence: u32,
 }
 
-const MOVIE_TIMESCALE: u32 = 1000;
-const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
+pub const MOVIE_TIMESCALE: u32 = 1000;
+pub const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
 impl<W: Write + Seek> Muxer<W> {
     pub fn new(out: W, tracks: Vec<Track>) -> Result<Self> {
@@ -84,11 +86,7 @@ impl<W: Write + Seek> Muxer<W> {
             sequence: 0,
         };
         let mut head = Vec::new();
-        boxed(&mut head, b"ftyp", |b| {
-            b.extend(b"isom");
-            b.extend(0x200u32.to_be_bytes());
-            b.extend(b"isomiso6iso2mp41");
-        });
+        file_type(&mut head);
         muxer.placeholder = head.len() as u64;
         // Becomes the 16-byte header of the final `mdat`.
         boxed(&mut head, b"free", |b| b.extend([0; 8]));
@@ -270,11 +268,15 @@ impl<W: Write + Seek> Muxer<W> {
             Media::Audio { .. } => (0x0100, 0, 0),
         };
         boxed(out, b"trak", |b| {
-            full(b, b"tkhd", 1, 3, |b| {
+            // Only one track of sound plays by default: the last.
+            let plays = index == 0 || index + 1 == self.tracks.len();
+            full(b, b"tkhd", 1, if plays { 3 } else { 2 }, |b| {
                 b.extend([0; 16]);
                 u32s(b, &[index as u32 + 1, 0]);
                 b.extend(shown.to_be_bytes());
-                b.extend([0; 12]);
+                b.extend([0; 8]);
+                // Sound tracks are alternatives to each other.
+                u16s(b, &[0, (volume > 0) as u16]);
                 u16s(b, &[volume, 0]);
                 u32s(b, &MATRIX);
                 u32s(b, &[width << 16, height << 16]);
@@ -300,7 +302,9 @@ impl<W: Write + Seek> Muxer<W> {
                 full(b, b"hdlr", 0, 0, |b| {
                     u32s(b, &[0]);
                     b.extend(if video { b"vide" } else { b"soun" });
-                    b.extend([0; 13]);
+                    b.extend([0; 12]);
+                    b.extend(track.name.as_bytes());
+                    b.push(0);
                 });
                 boxed(b, b"minf", |b| {
                     if video {
@@ -320,7 +324,8 @@ impl<W: Write + Seek> Muxer<W> {
                             sample_entry(b, &track.media);
                         });
                         if complete {
-                            sample_tables(b, &self.state[index], video);
+                            let state = &self.state[index];
+                            sample_tables(b, &state.samples, &state.chunks, video);
                         } else {
                             full(b, b"stts", 0, 0, |b| u32s(b, &[0]));
                             full(b, b"stsc", 0, 0, |b| u32s(b, &[0]));
@@ -385,9 +390,9 @@ fn sample_entry(out: &mut Vec<u8>, media: &Media) {
     }
 }
 
-fn sample_tables(out: &mut Vec<u8>, state: &TrackState, video: bool) {
+pub fn sample_tables(out: &mut Vec<u8>, samples: &[Sample], chunks: &[Chunk], video: bool) {
     let mut durations: Vec<[u32; 2]> = Vec::new();
-    for s in &state.samples {
+    for s in samples {
         match durations.last_mut() {
             Some([count, duration]) if *duration == s.duration => *count += 1,
             _ => durations.push([1, s.duration]),
@@ -399,7 +404,7 @@ fn sample_tables(out: &mut Vec<u8>, state: &TrackState, video: bool) {
     });
     if video {
         let keys: Vec<u32> = (1..)
-            .zip(&state.samples)
+            .zip(samples)
             .filter(|(_, s)| s.key)
             .map(|(n, _)| n)
             .collect();
@@ -409,7 +414,7 @@ fn sample_tables(out: &mut Vec<u8>, state: &TrackState, video: bool) {
         });
     }
     let mut runs: Vec<[u32; 3]> = Vec::new();
-    for (n, chunk) in (1..).zip(&state.chunks) {
+    for (n, chunk) in (1..).zip(chunks) {
         if runs.last().is_none_or(|r| r[1] != chunk.samples) {
             runs.push([n, chunk.samples, 1]);
         }
@@ -419,19 +424,24 @@ fn sample_tables(out: &mut Vec<u8>, state: &TrackState, video: bool) {
         runs.iter().for_each(|r| u32s(b, r));
     });
     full(out, b"stsz", 0, 0, |b| {
-        u32s(b, &[0, state.samples.len() as u32]);
-        state.samples.iter().for_each(|s| u32s(b, &[s.size]));
+        u32s(b, &[0, samples.len() as u32]);
+        samples.iter().for_each(|s| u32s(b, &[s.size]));
     });
     full(out, b"co64", 0, 0, |b| {
-        u32s(b, &[state.chunks.len() as u32]);
-        state
-            .chunks
-            .iter()
-            .for_each(|c| b.extend(c.offset.to_be_bytes()));
+        u32s(b, &[chunks.len() as u32]);
+        chunks.iter().for_each(|c| b.extend(c.offset.to_be_bytes()));
     });
 }
 
-fn boxed(out: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
+pub fn file_type(out: &mut Vec<u8>) {
+    boxed(out, b"ftyp", |b| {
+        b.extend(b"isom");
+        b.extend(0x200u32.to_be_bytes());
+        b.extend(b"isomiso6iso2mp41");
+    });
+}
+
+pub fn boxed(out: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
     let start = out.len();
     out.extend([0; 4]);
     out.extend(kind);
@@ -440,7 +450,7 @@ fn boxed(out: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
     out[start..start + 4].copy_from_slice(&size.to_be_bytes());
 }
 
-fn full(
+pub fn full(
     out: &mut Vec<u8>,
     kind: &[u8; 4],
     version: u8,
@@ -453,11 +463,11 @@ fn full(
     });
 }
 
-fn u32s(out: &mut Vec<u8>, values: &[u32]) {
+pub fn u32s(out: &mut Vec<u8>, values: &[u32]) {
     values.iter().for_each(|v| out.extend(v.to_be_bytes()));
 }
 
-fn u16s(out: &mut Vec<u8>, values: &[u16]) {
+pub fn u16s(out: &mut Vec<u8>, values: &[u16]) {
     values.iter().for_each(|v| out.extend(v.to_be_bytes()));
 }
 
@@ -483,11 +493,13 @@ mod tests {
         vec![
             Track {
                 media: video,
+                name: String::new(),
                 timescale: 90_000,
                 priming: 0,
             },
             Track {
                 media: audio,
+                name: "Audio".into(),
                 timescale: 48_000,
                 priming: 1024,
             },

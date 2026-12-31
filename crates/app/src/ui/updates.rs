@@ -230,7 +230,7 @@ impl App {
         self.pill(id, r, name, Font::Body, false)
     }
 
-    fn pill(&mut self, id: u32, r: Rect, name: &str, font: Font, bright: bool) -> bool {
+    pub(super) fn pill(&mut self, id: u32, r: Rect, name: &str, font: Font, bright: bool) -> bool {
         let hot = self.hot(r);
         let t = self.ease(id, hot as u32 as f32, 16.0);
         let (back, front) = if bright {

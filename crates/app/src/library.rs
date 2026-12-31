@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use lolrec_engine::{Export, export};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -21,8 +24,8 @@ use windows::Win32::UI::Shell::{
 use windows::core::{HSTRING, Interface};
 
 use crate::config::data_folder;
-use crate::events::Game;
-use crate::{Hwnd, WM_WAKE};
+use crate::game::Game;
+use crate::{Hwnd, WM_WAKE, clips, files, icons, storage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Moment {
@@ -83,6 +86,10 @@ impl Moment {
         self.day_number() == other.day_number()
     }
 
+    pub fn days_until(&self, later: &Self) -> i64 {
+        later.day_number() - self.day_number()
+    }
+
     pub fn day_label(&self, today: &Self) -> String {
         const DAYS: [&str; 7] = [
             "Jueves",
@@ -132,6 +139,8 @@ pub struct Recording {
     pub path: PathBuf,
     pub start: Option<Moment>,
     pub name: String,
+    /// For clips, the moment of the game they show.
+    pub minute: Option<String>,
     /// Only for games recorded with their events.
     pub game: Option<Game>,
     modified: u64,
@@ -170,6 +179,7 @@ impl Recording {
         let start = Moment::from_name(&name);
         Some(Self {
             game: Game::load(&path),
+            minute: clips::minute(&name),
             path,
             start,
             name,
@@ -188,6 +198,8 @@ pub struct Thumb {
 pub enum News {
     Info {
         path: PathBuf,
+        /// Large, to show in place of the video.
+        cover: bool,
         seconds: f64,
         thumb: Option<Thumb>,
     },
@@ -195,12 +207,95 @@ pub enum News {
         path: PathBuf,
         levels: Vec<f32>,
     },
+    Clip(Result<PathBuf>),
+    Deleted(PathBuf, Result<()>),
+    /// How far along the copy to share is, up to 1.
+    Sharing(f32),
+    Shared(Result<PathBuf>),
+    Icon {
+        name: String,
+        picture: Option<Thumb>,
+    },
+}
+
+/// Quick work with files.
+pub enum Job {
+    /// Saves a piece of a video, in seconds, as a clip.
+    Clip {
+        video: PathBuf,
+        folder: PathBuf,
+        piece: (f64, f64),
+    },
+    /// Joins several pieces in one.
+    Montage {
+        video: PathBuf,
+        folder: PathBuf,
+        pieces: Vec<(f64, f64)>,
+    },
+    /// To the Recycle Bin.
+    Delete(PathBuf),
+}
+
+impl Job {
+    fn run(self) -> News {
+        match self {
+            Self::Clip {
+                video,
+                folder,
+                piece: (from, to),
+            } => News::Clip(clips::save(&video, &folder, from, to)),
+            Self::Montage {
+                video,
+                folder,
+                pieces,
+            } => News::Clip(clips::montage(&video, &folder, &pieces)),
+            Self::Delete(video) => {
+                let mut result = files::recycle(&video);
+                // The player may take a moment to let go of it.
+                for _ in 0..10 {
+                    let hopeless = |e: &anyhow::Error| e.is::<files::NoBin>();
+                    if !result.as_ref().is_err_and(|e| !hopeless(e)) || !video.exists() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                    result = files::recycle(&video);
+                }
+                if let (Ok(()), Some(name)) = (&result, video.file_stem()) {
+                    storage::forget_waves(&[name.to_string_lossy().into_owned()]);
+                }
+                News::Deleted(video, result)
+            }
+        }
+    }
+}
+
+/// Converts a video into `folder` under a new name.
+fn share(
+    video: &Path,
+    folder: &Path,
+    options: Export,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32),
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let name = video.file_stem().context("no name")?.to_string_lossy();
+    let kind = if options.vertical {
+        "vertical"
+    } else {
+        "Discord"
+    };
+    let path = clips::free(folder, &format!("{name} {kind}"), "mp4").context("no free name")?;
+    export(video, &path, options, cancel, progress)?;
+    Ok(path)
 }
 
 /// Background workers. Results are collected with `news` after a `WM_WAKE`.
 pub struct Workers {
-    info: Sender<(PathBuf, i32)>,
+    info: Sender<(PathBuf, i32, bool)>,
     wave: Sender<Recording>,
+    job: Sender<Job>,
+    icon: Sender<String>,
+    send: Arc<dyn Fn(News) + Send + Sync>,
     pub news: Receiver<News>,
 }
 
@@ -211,19 +306,47 @@ impl Workers {
             _ = news_tx.send(item);
             hwnd.post(WM_WAKE);
         };
-        let (info, info_rx) = channel::<(PathBuf, i32)>();
+        let (info, info_rx) = channel::<(PathBuf, i32, bool)>();
         let send_info = send.clone();
         thread::spawn(move || {
             unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
-            for (path, width) in info_rx {
-                let (seconds, thumb) = unsafe { shell_info(&path, width) }.unwrap_or((0.0, None));
+            for (path, width, cover) in info_rx {
+                let read = || unsafe { shell_info(&path, width) }.unwrap_or((0.0, None));
+                let (mut seconds, mut thumb) = read();
+                // Windows may not be done with a file that was just written.
+                for _ in 0..3 {
+                    if thumb.is_some() || !path.exists() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(400));
+                    (seconds, thumb) = read();
+                }
                 send_info(News::Info {
                     path,
+                    cover,
                     seconds,
                     thumb,
                 });
             }
         });
+        let (job, job_rx) = channel::<Job>();
+        let send_job = send.clone();
+        thread::spawn(move || {
+            unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+            for job in job_rx {
+                send_job(job.run());
+            }
+        });
+        let (icon, icon_rx) = channel::<String>();
+        let send_icon = send.clone();
+        thread::spawn(move || {
+            unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+            for name in icon_rx {
+                let picture = icons::load(&name).ok();
+                send_icon(News::Icon { name, picture });
+            }
+        });
+        let send_any = Arc::new(send.clone());
         let (wave, wave_rx) = channel::<Recording>();
         thread::spawn(move || {
             unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -249,11 +372,37 @@ impl Workers {
                 }
             }
         });
-        Self { info, wave, news }
+        Self {
+            info,
+            wave,
+            job,
+            icon,
+            send: send_any,
+            news,
+        }
     }
 
-    pub fn request_info(&self, path: &Path, width: i32) {
-        _ = self.info.send((path.to_owned(), width));
+    pub fn request_info(&self, path: &Path, width: i32, cover: bool) {
+        _ = self.info.send((path.to_owned(), width, cover));
+    }
+
+    pub fn request(&self, job: Job) {
+        _ = self.job.send(job);
+    }
+
+    pub fn request_icon(&self, name: &str) {
+        _ = self.icon.send(name.to_owned());
+    }
+
+    /// Makes a copy to share until `cancel` is set.
+    pub fn share(&self, video: PathBuf, folder: PathBuf, options: Export, cancel: Arc<AtomicBool>) {
+        let send = self.send.clone();
+        thread::spawn(move || {
+            unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let progress = |part| send(News::Sharing(part));
+            let result = share(&video, &folder, options, &cancel, progress);
+            send(News::Shared(result));
+        });
     }
 
     pub fn request_wave(&self, item: &Recording) {

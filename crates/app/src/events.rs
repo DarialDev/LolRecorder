@@ -1,168 +1,53 @@
-//! What happened in a game and when, from the API that League of Legends
-//! serves on this computer while a game is running. Saved next to the video.
+//! What happens in a game and when, from the API that League of Legends serves
+//! on this computer while a game is running. Saved next to the video.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::game::{Game, Kind, Mark, Player, Purchase, text};
 use crate::http::{Client, Server};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Kill,
-    Death,
-    Assist,
-    Dragon,
-    Baron,
-    Herald,
-    Grub,
-    Atakhan,
-    Turret,
-    Inhibitor,
-    Ace,
-}
-
-const KINDS: [(Kind, &str); 11] = [
-    (Kind::Kill, "kill"),
-    (Kind::Death, "death"),
-    (Kind::Assist, "assist"),
-    (Kind::Dragon, "dragon"),
-    (Kind::Baron, "baron"),
-    (Kind::Herald, "herald"),
-    (Kind::Grub, "grub"),
-    (Kind::Atakhan, "atakhan"),
-    (Kind::Turret, "turret"),
-    (Kind::Inhibitor, "inhibitor"),
-    (Kind::Ace, "ace"),
-];
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Mark {
-    /// Seconds into the video.
-    pub time: f64,
-    pub kind: Kind,
-    /// Good for the player's team.
-    pub ally: bool,
-    /// The other champion, or the type of dragon.
-    pub detail: String,
-    /// Kills in quick succession, this one included.
-    pub streak: u32,
-}
-
-impl Mark {
-    pub fn label(&self) -> String {
-        let who = &self.detail;
-        let team = if self.ally { "Tu equipo" } else { "El enemigo" };
-        match self.kind {
-            Kind::Kill => match self.streak {
-                0 | 1 => format!("Mataste a {who}"),
-                2 => format!("Doble asesinato: {who}"),
-                3 => format!("Triple asesinato: {who}"),
-                4 => format!("Cuádruple asesinato: {who}"),
-                _ => format!("Pentakill: {who}"),
-            },
-            Kind::Death if who.is_empty() => "Moriste".into(),
-            Kind::Death => format!("Te mató {who}"),
-            Kind::Assist => format!("Asistencia contra {who}"),
-            Kind::Dragon => {
-                let dragon = match who.as_str() {
-                    "Fire" => "dragón infernal",
-                    "Water" => "dragón de océano",
-                    "Earth" => "dragón de montaña",
-                    "Air" => "dragón de las nubes",
-                    "Hextech" => "dragón hextech",
-                    "Chemtech" => "dragón quimtech",
-                    "Elder" => "dragón anciano",
-                    _ => "dragón",
-                };
-                format!("{team} mató al {dragon}")
-            }
-            Kind::Baron => format!("{team} mató al Barón Nashor"),
-            Kind::Herald => format!("{team} mató al Heraldo"),
-            Kind::Grub => format!("{team} mató una larva del Vacío"),
-            Kind::Atakhan => format!("{team} mató a Atakhan"),
-            Kind::Turret => format!("{team} derribó una torre"),
-            Kind::Inhibitor => format!("{team} derribó un inhibidor"),
-            Kind::Ace => format!("{team} hizo un ace"),
-        }
+fn player(p: &Value, my_team: &str) -> Player {
+    let number = |v: &Value| v.as_f64().unwrap_or(0.0) as u32;
+    let score = &p["scores"];
+    // `GeneratedTip_SummonerSpell_SummonerFlash_DisplayName`
+    let spell = |key: &str| {
+        let raw = text(&p["summonerSpells"][key]["rawDisplayName"]);
+        let mut parts = raw.split('_').filter(|s| s.starts_with("Summoner"));
+        parts
+            .find(|s| *s != "SummonerSpell")
+            .unwrap_or("")
+            .to_owned()
+    };
+    let raw = text(&p["rawChampionName"]);
+    let mut items: Vec<&Value> = p["items"].as_array().into_iter().flatten().collect();
+    items.sort_by_key(|i| i["slot"].as_u64());
+    Player {
+        name: text(&p["riotIdGameName"]).into(),
+        champion: text(&p["championName"]).into(),
+        picture: raw.rsplit('_').next().unwrap_or("").into(),
+        ally: p["team"] == my_team,
+        role: text(&p["position"]).into(),
+        score: (
+            number(&score["kills"]),
+            number(&score["deaths"]),
+            number(&score["assists"]),
+        ),
+        level: number(&p["level"]),
+        cs: number(&score["creepScore"]),
+        vision: number(&score["wardScore"]),
+        items: items.iter().map(|i| number(&i["itemID"])).collect(),
+        spells: vec![spell("summonerSpellOne"), spell("summonerSpellTwo")],
+        keystone: text(&p["runes"]["keystone"]["displayName"]).into(),
+        gold: 0,
+        damage: 0,
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Game {
-    pub champion: String,
-    pub score: (u32, u32, u32),
-    pub won: Option<bool>,
-    pub marks: Vec<Mark>,
-}
-
-impl Game {
-    fn file(video: &Path) -> PathBuf {
-        video.with_extension("json")
-    }
-
-    pub fn load(video: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::file(video)).ok()?;
-        Some(Self::parse(&serde_json::from_str(&text).ok()?))
-    }
-
-    fn save(&self, video: &Path) -> std::io::Result<()> {
-        std::fs::write(Self::file(video), format!("{:#}", self.to_json()))
-    }
-
-    fn to_json(&self) -> Value {
-        let marks = self.marks.iter().map(|m| {
-            let kind = KINDS.iter().find(|k| k.0 == m.kind).map(|k| k.1);
-            json!({
-                "time": (m.time * 1000.0).round() / 1000.0,
-                "kind": kind,
-                "ally": m.ally,
-                "detail": m.detail,
-                "streak": m.streak,
-            })
-        });
-        json!({
-            "champion": self.champion,
-            "kills": self.score.0,
-            "deaths": self.score.1,
-            "assists": self.score.2,
-            "won": self.won,
-            "events": marks.collect::<Vec<_>>(),
-        })
-    }
-
-    fn parse(v: &Value) -> Self {
-        let number = |v: &Value| v.as_u64().unwrap_or(0) as u32;
-        let marks = v["events"].as_array().into_iter().flatten();
-        Self {
-            champion: text(&v["champion"]).into(),
-            score: (
-                number(&v["kills"]),
-                number(&v["deaths"]),
-                number(&v["assists"]),
-            ),
-            won: v["won"].as_bool(),
-            marks: marks
-                .filter_map(|m| {
-                    Some(Mark {
-                        time: m["time"].as_f64()?,
-                        kind: KINDS.iter().find(|k| m["kind"] == k.1)?.0,
-                        ally: m["ally"].as_bool()?,
-                        detail: text(&m["detail"]).into(),
-                        streak: number(&m["streak"]),
-                    })
-                })
-                .collect(),
-        }
-    }
-}
-
-fn text(v: &Value) -> &str {
-    v.as_str().unwrap_or_default()
 }
 
 /// Turns the game's own events into marks from the player's point of view.
@@ -173,6 +58,8 @@ struct Tracker {
     /// Index of the person playing here.
     me: Option<usize>,
     next_event: u64,
+    /// What the player owns, to notice what is new.
+    owned: Vec<(u64, u64)>,
 }
 
 impl Tracker {
@@ -183,6 +70,46 @@ impl Tracker {
             let score = |key: &str| me["scores"][key].as_u64().unwrap_or(0) as u32;
             self.game.champion = text(&me["championName"]).into();
             self.game.score = (score("kills"), score("deaths"), score("assists"));
+            let my_team = text(&me["team"]).to_owned();
+            self.game.details.me = self.me;
+            self.game.details.players = self.players.iter().map(|p| player(p, &my_team)).collect();
+        }
+    }
+
+    /// Follows what changes little by little. `now` is the time in the video.
+    fn follow(&mut self, now: f64) {
+        let Some(me) = self.me.map(|i| &self.players[i]) else {
+            return;
+        };
+        let details = &mut self.game.details;
+        // What was already there when joining late was bought before.
+        let first_look = self.owned.is_empty() && details.purchases.is_empty();
+        let late = first_look && now - details.offset > 120.0;
+        let mut owned: Vec<(u64, u64)> = Vec::new();
+        for item in me["items"].as_array().into_iter().flatten() {
+            let id = item["itemID"].as_u64().unwrap_or(0);
+            let count = item["count"].as_u64().unwrap_or(1);
+            match owned.iter_mut().find(|o| o.0 == id) {
+                Some(same) => same.1 += count,
+                None => owned.push((id, count)),
+            }
+            let had = |o: &&(u64, u64)| o.0 == id;
+            let before = self.owned.iter().find(had).map_or(0, |o| o.1);
+            let total = owned.iter().find(had).map_or(0, |o| o.1);
+            // Potions and wards say little about the game.
+            if total > before && !late && item["consumable"] != true {
+                details.purchases.push(Purchase {
+                    time: now,
+                    item: id as u32,
+                    name: text(&item["displayName"]).into(),
+                });
+            }
+        }
+        self.owned = owned;
+        if details.cs.last().is_none_or(|last| now - last[0] >= 30.0) {
+            let cs = |p: Option<&Player>| p.map_or(0, |p| p.cs) as f64;
+            let point = [now, cs(self.game.me()), cs(self.game.opponent())];
+            self.game.details.cs.push(point);
         }
     }
 
@@ -278,16 +205,28 @@ impl Tracker {
 }
 
 /// Follows the game in progress and writes its events beside `video` as they
-/// happen, until `done`. `started` is the video's first instant.
-pub fn watch(video: &Path, started: Instant, done: &AtomicBool) {
-    let Ok(client) = Client::new("127.0.0.1", 2999, Server::Game) else {
-        return;
+/// happen, until `done`, adding to what is `known`. `started` is the video's
+/// first instant.
+pub fn watch(
+    video: &Path,
+    known: Game,
+    started: Instant,
+    bookmarks: &Mutex<Vec<f64>>,
+    done: &AtomicBool,
+) {
+    let client = Client::new("127.0.0.1", 2999, Server::Game);
+    let mut tracker = Tracker {
+        game: known,
+        ..Default::default()
     };
-    let mut tracker = Tracker::default();
     let mut round = 0;
     while !done.load(Relaxed) {
         // Fails while the game loads and after it ends; just try again.
-        if let Ok(true) = poll(&client, &mut tracker, started, round % 5 == 0) {
+        let mut changed = client
+            .as_ref()
+            .is_ok_and(|c| matches!(poll(c, &mut tracker, started, round % 5 == 0), Ok(true)));
+        changed |= tracker.game.add_bookmarks(bookmarks);
+        if changed {
             _ = tracker.game.save(video);
         }
         round += 1;
@@ -296,6 +235,9 @@ pub fn watch(video: &Path, started: Instant, done: &AtomicBool) {
                 thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+    if tracker.game.add_bookmarks(bookmarks) {
+        _ = tracker.game.save(video);
     }
 }
 
@@ -324,10 +266,14 @@ fn poll(client: &Client, tracker: &mut Tracker, started: Instant, full: bool) ->
     if tracker.me.is_none() {
         bail!("spectating or still loading");
     }
+    (tracker.game.details.offset, tracker.game.details.seconds) = (offset, game_time);
+    tracker.follow(game_time + offset);
     for event in fresh {
         tracker.add(event, offset);
         tracker.next_event = event["EventID"].as_u64().unwrap_or(0) + 1;
     }
+    // A bookmark may have come before an event that is only known now.
+    tracker.game.sort();
     Ok(tracker.game != old)
 }
 
@@ -339,6 +285,8 @@ fn ask(client: &Client, what: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn tracker() -> Tracker {
@@ -391,6 +339,77 @@ mod tests {
         );
         assert_eq!(t.game.marks[0].time, 70.0);
         assert_eq!((t.game.score, t.game.won), ((2, 1, 1), Some(true)));
+        assert_eq!(Game::parse(&t.game.to_json()), t.game);
+    }
+
+    #[test]
+    fn bookmarks_go_with_the_events() {
+        let mut t = tracker();
+        let kill = json!({"EventName": "ChampionKill", "EventTime": 60.0, "KillerName": "Yo", "VictimName": "Rival"});
+        t.add(&kill, 0.0);
+        let times = Mutex::new(vec![30.0, 90.0]);
+        assert!(t.game.add_bookmarks(&times));
+        assert!(!t.game.add_bookmarks(&times));
+        let marks =
+            |g: &Game| -> Vec<(f64, Kind)> { g.marks.iter().map(|m| (m.time, m.kind)).collect() };
+        assert_eq!(
+            marks(&t.game),
+            [
+                (30.0, Kind::Bookmark),
+                (60.0, Kind::Kill),
+                (90.0, Kind::Bookmark)
+            ]
+        );
+        assert_eq!(Game::parse(&t.game.to_json()), t.game);
+        let piece = t.game.pieces(&[(20.0, 40.0), (50.0, 80.0)]);
+        assert_eq!(marks(&piece), [(10.0, Kind::Bookmark), (30.0, Kind::Kill)]);
+        assert_eq!(piece.champion, "Rumble");
+    }
+
+    /// Shaped like Riot's own sample of the API.
+    #[test]
+    fn follows_the_players() {
+        let player = |name: &str, team: &str, raw: &str, cs: u32, items: Value| {
+            json!({
+                "riotId": format!("{name}#LAS"), "riotIdGameName": name, "team": team,
+                "championName": raw, "rawChampionName": format!("game_character_displayname_{raw}"),
+                "position": "MIDDLE", "level": 6, "items": items,
+                "runes": {"keystone": {"displayName": "Electrocutar", "id": 8112}},
+                "scores": {"kills": 1, "deaths": 2, "assists": 3, "creepScore": cs, "wardScore": 7.5},
+                "summonerSpells": {
+                    "summonerSpellOne": {"rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName"},
+                    "summonerSpellTwo": {"rawDisplayName": "GeneratedTip_SummonerSpell_SummonerDot_DisplayName"},
+                },
+            })
+        };
+        let item = |id: u32, name: &str, slot: u32, consumable: bool| json!({"itemID": id, "displayName": name, "count": 1, "slot": slot, "consumable": consumable});
+        let ring = item(1056, "Anillo de Doran", 0, false);
+        let potion = item(2003, "Poción", 1, true);
+        let boots = item(1001, "Botas", 2, false);
+        let mut t = Tracker::default();
+        for (now, cs, items) in [
+            (10.0, 0, json!([ring, potion])),
+            (15.0, 4, json!([ring])),
+            (50.0, 31, json!([boots, ring])),
+        ] {
+            let players = json!([
+                player("Yo", "ORDER", "Ahri", cs, items),
+                player("Rival", "CHAOS", "MonkeyKing", 2 * cs, json!([])),
+            ]);
+            t.set_players(&players, "Yo#LAS");
+            t.follow(now);
+        }
+        let me = t.game.me().unwrap();
+        assert_eq!(
+            (me.picture.as_str(), me.vision, me.score),
+            ("Ahri", 7, (1, 2, 3))
+        );
+        assert_eq!(me.spells, ["SummonerFlash", "SummonerDot"]);
+        assert_eq!(me.items, [1056, 1001]);
+        assert_eq!(t.game.opponent().unwrap().picture, "MonkeyKing");
+        let bought = t.game.details.purchases.iter().map(|p| (p.time, p.item));
+        assert_eq!(bought.collect::<Vec<_>>(), [(10.0, 1056), (50.0, 1001)]);
+        assert_eq!(t.game.details.cs, [[10.0, 0.0, 0.0], [50.0, 31.0, 62.0]]);
         assert_eq!(Game::parse(&t.game.to_json()), t.game);
     }
 

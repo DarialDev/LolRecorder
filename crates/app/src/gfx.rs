@@ -271,6 +271,37 @@ impl Gfx {
         unsafe { self.ctx.FillRoundedRectangle(&shape, self.paint(color)) };
     }
 
+    /// A line through some points, or with `fill` the area they enclose.
+    pub fn path(&self, points: &[(f32, f32)], fill: bool, width: f32, color: Color) {
+        let Some((first, rest)) = points.split_first() else {
+            return;
+        };
+        let at = |p: &(f32, f32)| Vector2 { x: p.0, y: p.1 };
+        let rest: Vec<Vector2> = rest.iter().map(at).collect();
+        let (begin, end) = match fill {
+            true => (D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED),
+            false => (D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN),
+        };
+        let draw = || -> windows::core::Result<()> {
+            unsafe {
+                let shape = self.ctx.GetFactory()?.CreatePathGeometry()?;
+                let sink = shape.Open()?;
+                sink.SetSegmentFlags(D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN);
+                sink.BeginFigure(at(first), begin);
+                sink.AddLines(&rest);
+                sink.EndFigure(end);
+                sink.Close()?;
+                let brush = self.paint(color);
+                match fill {
+                    true => self.ctx.FillGeometry(&shape, brush, None),
+                    false => self.ctx.DrawGeometry(&shape, brush, width, None),
+                }
+            }
+            Ok(())
+        };
+        _ = draw();
+    }
+
     pub fn outline(&self, r: Rect, radius: f32, width: f32, color: Color) {
         let shape = D2D1_ROUNDED_RECT {
             rect: r.d2d(),
