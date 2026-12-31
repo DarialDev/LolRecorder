@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "lolrec-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "lolrec-engine",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "lolrec-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "lolrec-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "nnnoiseless",
