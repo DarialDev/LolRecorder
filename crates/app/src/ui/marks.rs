@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 
-use super::{Action, App, BLUE, GOLD, INK, LEAD_IN, RED, clock};
-use crate::events::{Kind, Mark};
+use super::{Action, App, BLUE, GOLD, INK, RED, clock};
+use crate::game::{Kind, Mark};
 use crate::gfx::{Align, Color, Font, Gfx, Picture, Rect};
 
 macro_rules! picture {
@@ -12,7 +12,7 @@ macro_rules! picture {
     };
 }
 
-const PICTURES: [(Kind, &str); 11] = [
+const PICTURES: [(Kind, &str); 12] = [
     (Kind::Kill, picture!("kill")),
     (Kind::Death, picture!("death")),
     (Kind::Assist, picture!("assist")),
@@ -24,6 +24,7 @@ const PICTURES: [(Kind, &str); 11] = [
     (Kind::Turret, picture!("turret")),
     (Kind::Inhibitor, picture!("inhibitor")),
     (Kind::Ace, picture!("ace")),
+    (Kind::Bookmark, picture!("bookmark")),
 ];
 
 pub fn load(gfx: &Gfx) -> Result<Vec<Picture>> {
@@ -34,6 +35,7 @@ fn color(mark: &Mark) -> Color {
     match mark.kind {
         Kind::Kill | Kind::Assist => BLUE,
         Kind::Death => RED,
+        Kind::Bookmark => INK,
         _ if mark.ally => GOLD,
         _ => RED,
     }
@@ -51,6 +53,7 @@ fn size(mark: &Mark) -> f32 {
 /// Who keeps its picture when there is no room for all.
 fn rank(mark: &Mark) -> u32 {
     match mark.kind {
+        Kind::Bookmark => 20,
         Kind::Baron | Kind::Dragon | Kind::Herald | Kind::Atakhan => 14,
         // Deaths teach more than single kills, but not than double ones.
         Kind::Death => 12,
@@ -138,9 +141,11 @@ impl App {
         }
         let at: Vec<f32> = marks
             .iter()
-            .map(|m| r.x + (m.time / duration).min(1.0) as f32 * r.w)
+            .map(|m| self.place(m.time.min(duration), r))
             .collect();
-        let groups = group(marks, &at);
+        let mut groups = group(marks, &at);
+        // While cutting a clip only part of the video is on screen.
+        groups.retain(|g| (r.x - 1.0..=r.right() + 1.0).contains(&g.x));
         let shown = choose(&groups);
         let (row, dots) = (r.y + 12.0, r.bottom() - 4.0);
 
@@ -228,7 +233,8 @@ impl App {
                 self.gfx.round(line, 7.0, INK.alpha(0.1));
             }
             // Where on the timeline: all of them, or just the one pointed at.
-            if hot || !inside {
+            let on_screen = (r.x - 1.0..=r.right() + 1.0).contains(&at[*i]);
+            if on_screen && (hot || !inside) {
                 let stem = Rect::new(at[*i] - 0.5, r.bottom() + 3.0, 1.0, 60.0);
                 self.gfx.fill(stem, INK.alpha(0.8));
             }
@@ -241,7 +247,7 @@ impl App {
             self.gfx.text(label, text, Font::Small, Align::Left, INK);
             // Pressing the picture itself goes to the first of the group.
             if self.pressed && (hot || !inside && n == 0) {
-                actions.push(Action::Seek((mark.time - LEAD_IN).max(0.0), true));
+                actions.push(Action::Seek(mark.lead_in(), true));
             }
         }
         (group.members[0], area)

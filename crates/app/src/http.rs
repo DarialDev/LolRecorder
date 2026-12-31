@@ -30,6 +30,8 @@ pub enum Server {
     Public,
     /// The game on this computer, which signs its own certificate.
     Game,
+    /// The same, for answers that take a while.
+    SlowGame,
     /// A stand-in for GitHub on this computer, to try updates out.
     #[cfg(feature = "local-updates")]
     Local,
@@ -54,6 +56,8 @@ pub struct Client {
     connection: Handle,
     _session: Handle,
     server: Server,
+    /// Sent along with every request.
+    headers: Vec<u16>,
 }
 
 impl Client {
@@ -72,6 +76,7 @@ impl Client {
             ))?;
             match server {
                 Server::Game => WinHttpSetTimeouts(session.0, 500, 500, 1000, 1000)?,
+                Server::SlowGame => WinHttpSetTimeouts(session.0, 500, 500, 10_000, 10_000)?,
                 _ => WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000)?,
             }
             let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
@@ -79,8 +84,16 @@ impl Client {
                 connection,
                 _session: session,
                 server,
+                headers: Vec::new(),
             })
         }
+    }
+
+    pub fn with_password(mut self, user: &str, password: &str) -> Self {
+        let secret = base64(format!("{user}:{password}").as_bytes());
+        let header = format!("Authorization: Basic {secret}");
+        self.headers = header.encode_utf16().collect();
+        self
     }
 
     /// Fetches the whole answer, reporting how many bytes have arrived.
@@ -100,7 +113,7 @@ impl Client {
                 std::ptr::null(),
                 flags,
             ))?;
-            if self.server == Server::Game {
+            if matches!(self.server, Server::Game | Server::SlowGame) {
                 // This never leaves the PC.
                 let trust = SECURITY_FLAG_IGNORE_UNKNOWN_CA
                     | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
@@ -112,7 +125,8 @@ impl Client {
                     Some(&trust.to_ne_bytes()),
                 )?;
             }
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+            let headers = (!self.headers.is_empty()).then_some(&self.headers[..]);
+            WinHttpSendRequest(request.0, headers, None, 0, 0, 0)?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
             let (mut status, mut size) = (0u32, 4u32);
             WinHttpQueryHeaders(
@@ -144,6 +158,39 @@ impl Client {
                 }
                 progress(body.len());
             }
+        }
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for group in data.chunks(3) {
+        let part = |i: usize| (group.get(i).copied().unwrap_or(0) as usize) << (16 - 8 * i);
+        let bits = part(0) | part(1) | part(2);
+        for i in 0..4 {
+            out.push(match i <= group.len() {
+                true => LETTERS[bits >> (18 - 6 * i) & 63] as char,
+                false => '=',
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64;
+
+    #[test]
+    fn encodes_passwords() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("riot:x", "cmlvdDp4"),
+            ("ab", "YWI="),
+            ("a", "YQ=="),
+        ] {
+            assert_eq!(base64(plain.as_bytes()), encoded);
         }
     }
 }

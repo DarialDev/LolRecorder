@@ -1,5 +1,5 @@
-//! Captures the game (or everything Windows plays) and the microphone, lays
-//! each on the recording timeline without gaps and mixes them.
+//! Captures the game (or everything Windows plays), other programs and the
+//! microphone, lays each on the recording timeline without gaps and mixes them.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -25,6 +25,8 @@ use windows::core::{HSTRING, IUnknown, Interface, PWSTR, Ref, implement};
 
 use crate::aac::{BYTES_PER_FRAME, CHANNELS, SAMPLE_RATE};
 use crate::clock::{self, HNS_PER_SEC};
+use crate::denoise::Denoiser;
+use crate::programs;
 use crate::writer::Writer;
 
 /// Timestamp jitter tolerated before realigning.
@@ -61,7 +63,7 @@ pub struct Device {
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioStats {
-    pub source: &'static str,
+    pub source: String,
     pub packets: u64,
     pub silence_frames: i64,
     pub trimmed_frames: i64,
@@ -124,20 +126,37 @@ enum Source {
     /// One process tree, or with `false` everything but that tree. Follows the
     /// programs from one output device to another.
     Process(u32, bool),
+    /// Another program, by the name of its executable. It may open later.
+    App(String),
     Microphone(Microphone),
 }
 
 impl Source {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         match self {
             Self::Process(_, true) => "game",
+            Self::App(exe) => exe,
             Self::Process(_, false) => "system",
             Self::Microphone(_) => "microphone",
         }
     }
 
+    /// Name of its track in the file, as video editors show it.
+    fn label(&self) -> String {
+        match self {
+            Self::Process(_, true) => "Juego".into(),
+            Self::Process(_, false) => "Windows".into(),
+            Self::App(exe) => exe.trim_end_matches(".exe").into(),
+            Self::Microphone(_) => "Micrófono".into(),
+        }
+    }
+
     unsafe fn activate(&self) -> Result<IAudioClient> {
         match self {
+            Self::App(exe) => {
+                let pid = programs::find(exe).context("the program is not open")?;
+                unsafe { activate_process(pid, true) }
+            }
             Self::Process(pid, only) => unsafe { activate_process(*pid, *only) },
             Self::Microphone(which) => unsafe {
                 let all: IMMDeviceEnumerator =
@@ -226,7 +245,7 @@ impl Stream {
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
             let flags = flags
                 | match source {
-                    Source::Process(..) => AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    Source::Process(..) | Source::App(_) => AUDCLNT_STREAMFLAGS_LOOPBACK,
                     Source::Microphone(_) => AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 };
             client.Initialize(
@@ -258,40 +277,98 @@ impl Drop for Stream {
     }
 }
 
-/// Records the chosen sources until `stop` is set. `start` is the recording's
-/// time zero. The microphone comes with its volume, 1.0 being unchanged. A
+/// What to record.
+pub struct Inputs {
+    sources: Vec<Source>,
+    amplifier: Amplifier,
+    denoise: bool,
+    separate: bool,
+}
+
+impl Inputs {
+    /// The microphone's volume leaves it unchanged at 1.0.
+    pub fn new(
+        pid: u32,
+        sound: Sound,
+        apps: &[String],
+        microphone: Option<&Microphone>,
+        volume: f32,
+    ) -> Self {
+        let mut sources = Vec::new();
+        match sound {
+            Sound::Game => sources.push(Source::Process(pid, true)),
+            // The other programs are already part of it.
+            Sound::System => sources.push(Source::Process(std::process::id(), false)),
+            Sound::Off => {}
+        }
+        if sound != Sound::System {
+            sources.extend(apps.iter().cloned().map(Source::App));
+        }
+        sources.extend(microphone.cloned().map(Source::Microphone));
+        Self {
+            sources,
+            amplifier: Amplifier::new(volume),
+            denoise: false,
+            separate: false,
+        }
+    }
+
+    /// Takes the background noise out of the microphone.
+    pub fn denoise(mut self, on: bool) -> Self {
+        self.denoise = on;
+        self
+    }
+
+    /// Also keeps each source on a track of its own.
+    pub fn separate(mut self, on: bool) -> Self {
+        self.separate = on && self.sources.len() > 1;
+        self
+    }
+
+    /// Names of the tracks in the file. The last has everything: it is the one
+    /// that Windows plays, and the only one marked to be played by default.
+    pub fn tracks(&self) -> Vec<String> {
+        if self.sources.is_empty() {
+            return Vec::new();
+        }
+        if !self.separate {
+            return vec!["Audio".into()];
+        }
+        let own = self.sources.iter().map(Source::label);
+        own.chain(["Mezcla".into()]).collect()
+    }
+}
+
+/// Records until `stop` is set. `start` is the recording's time zero. A
 /// device that fails leaves silence, never a lost recording.
 pub fn run(
     writer: &Writer,
-    pid: u32,
-    sound: Sound,
-    microphone: Option<(&Microphone, f32)>,
+    inputs: &Inputs,
     start: i64,
     stop: &AtomicBool,
 ) -> Result<Vec<AudioStats>> {
-    let sound = match sound {
-        Sound::Game => Some(Source::Process(pid, true)),
-        Sound::System => Some(Source::Process(std::process::id(), false)),
-        Sound::Off => None,
-    };
-    let microphone =
-        microphone.map(|(m, volume)| (Source::Microphone(m.clone()), Some(Amplifier::new(volume))));
-    let sources: Vec<_> = sound
-        .map(|s| (s, None))
-        .into_iter()
-        .chain(microphone)
-        .collect();
-    let mixer = Mixer::new(sources.len(), |pcm: &[u8]| writer.write_audio(pcm));
+    let mix = inputs.tracks().len().saturating_sub(1);
+    let mixer = Mixer::new(inputs.sources.len(), |pcm: &[u8]| {
+        writer.write_audio(mix, pcm)
+    });
     let stats = thread::scope(|scope| {
-        let threads: Vec<_> = sources
+        let threads: Vec<_> = inputs
+            .sources
             .iter()
             .enumerate()
-            .map(|(index, (source, amplifier))| {
+            .map(|(index, source)| {
                 let mixer = &mixer;
                 scope.spawn(move || {
                     unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
                     let mut track = Track::new(mixer, index, source.name());
-                    track.amplifier = amplifier.clone();
+                    if let Source::Microphone(_) = source {
+                        track.amplifier = Some(inputs.amplifier.clone());
+                        track.denoiser = inputs.denoise.then(Denoiser::new);
+                    }
+                    if inputs.separate {
+                        let own = move |pcm: &[u8]| writer.write_audio(index, pcm);
+                        track.own = Some(Box::new(own));
+                    }
                     unsafe { track.record(source, start, stop)? };
                     Ok(track.stats)
                 })
@@ -448,26 +525,33 @@ impl<F: Fn(&[u8]) -> Result<()>> Mixer<F> {
     }
 }
 
+type Own<'a> = Box<dyn Fn(&[u8]) -> Result<()> + 'a>;
+
 struct Track<'a, F> {
     mixer: &'a Mixer<F>,
     index: usize,
     /// Frames delivered so far, silence included.
     position: i64,
+    denoiser: Option<Denoiser>,
     amplifier: Option<Amplifier>,
+    /// Receives this source alone, besides the mix.
+    own: Option<Own<'a>>,
     stats: AudioStats,
 }
 
 impl<'a, F: Fn(&[u8]) -> Result<()>> Track<'a, F> {
-    fn new(mixer: &'a Mixer<F>, index: usize, source: &'static str) -> Self {
+    fn new(mixer: &'a Mixer<F>, index: usize, source: &str) -> Self {
         let stats = AudioStats {
-            source,
+            source: source.into(),
             ..Default::default()
         };
         Self {
             mixer,
             index,
             position: 0,
+            denoiser: None,
             amplifier: None,
+            own: None,
             stats,
         }
     }
@@ -476,7 +560,18 @@ impl<'a, F: Fn(&[u8]) -> Result<()>> Track<'a, F> {
         let to_frames = |time: i64| (time - start) * SAMPLE_RATE as i64 / HNS_PER_SEC;
         let mut stream = None;
         let mut retry_at = 0;
+        let (mut program, mut check_at) = (None, 0);
         while !stop.load(Ordering::Relaxed) {
+            // A program that was closed and opened again is another process.
+            if let Source::App(exe) = source
+                && clock::now() >= check_at
+            {
+                let now = programs::find(exe);
+                if now != program {
+                    (program, stream) = (now, None);
+                }
+                check_at = clock::now() + 5 * HNS_PER_SEC;
+            }
             if stream.is_none() && clock::now() >= retry_at {
                 match unsafe { Stream::open(source) } {
                     Ok(opened) => stream = Some(opened),
@@ -567,13 +662,14 @@ impl<'a, F: Fn(&[u8]) -> Result<()>> Track<'a, F> {
         }
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         self.stats.peak = self.stats.peak.max(peak as f32 / 32768.0);
-        match &mut self.amplifier {
-            Some(amplifier) => {
-                let samples = amplifier.apply(samples);
-                self.append(samples.into_iter())
-            }
-            None => self.append(samples.iter().copied()),
+        let mut samples = std::borrow::Cow::Borrowed(samples);
+        if let Some(denoiser) = &mut self.denoiser {
+            samples = denoiser.apply(&samples).into();
         }
+        if let Some(amplifier) = &mut self.amplifier {
+            samples = amplifier.apply(&samples).into();
+        }
+        self.append(samples.iter().copied())
     }
 
     fn silence(&mut self, frames: i64) -> Result<()> {
@@ -581,7 +677,11 @@ impl<'a, F: Fn(&[u8]) -> Result<()>> Track<'a, F> {
         self.append(std::iter::repeat_n(0, frames as usize * CHANNELS as usize))
     }
 
-    fn append(&mut self, samples: impl ExactSizeIterator<Item = i16>) -> Result<()> {
+    fn append(&mut self, samples: impl ExactSizeIterator<Item = i16> + Clone) -> Result<()> {
+        if let Some(own) = &self.own {
+            let pcm: Vec<u8> = samples.clone().flat_map(i16::to_le_bytes).collect();
+            own(&pcm)?;
+        }
         self.position += samples.len() as i64 / CHANNELS as i64;
         self.mixer.add(self.index, samples)
     }
@@ -619,6 +719,40 @@ mod tests {
         // The usual case leaves the sound untouched.
         let speech = [12_000, -8_000, 300, -5];
         assert_eq!(Amplifier::new(1.0).apply(&speech), speech);
+    }
+
+    #[test]
+    fn names_a_track_for_each_source() {
+        let apps = ["Discord.exe".to_owned()];
+        let inputs = |sound, microphone: Option<&Microphone>| {
+            Inputs::new(1, sound, &apps, microphone, 1.0)
+                .separate(true)
+                .tracks()
+        };
+        let all = inputs(Sound::Game, Some(&Microphone::Default));
+        assert_eq!(all, ["Juego", "Discord", "Micrófono", "Mezcla"]);
+        assert_eq!(inputs(Sound::System, None), ["Audio"]);
+        assert!(
+            Inputs::new(1, Sound::Off, &[], None, 1.0)
+                .tracks()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_track_of_its_own_gets_only_its_source() {
+        let own = Mutex::new(Vec::new());
+        let mixer = Mixer::new(2, |_: &[u8]| Ok(()));
+        let mut mic = Track::new(&mixer, 1, "microphone");
+        mic.own = Some(Box::new(|pcm: &[u8]| {
+            own.lock().unwrap().extend_from_slice(pcm);
+            Ok(())
+        }));
+        mic.push(2_000, &[1, 2]).unwrap();
+        // The silence before it is there too, so that tracks stay in step.
+        let own = own.lock().unwrap();
+        assert_eq!(own.len(), 2_001 * BYTES_PER_FRAME);
+        assert_eq!(own[own.len() - 4..], [1, 0, 2, 0]);
     }
 
     #[test]

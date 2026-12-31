@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 
-use crate::audio::{self, AudioStats, Microphone, Sound};
+use crate::audio::{self, AudioStats, Inputs, Microphone, Sound};
 use crate::capture::{Capture, Delivery, Frame};
 use crate::clock::{self, HNS_PER_SEC, Timer};
 use crate::convert::Converter;
@@ -28,9 +28,16 @@ pub struct Settings {
     /// Average bits per second, or `None` for constant quality.
     pub bitrate: Option<u32>,
     pub sound: Sound,
+    /// Other programs to record, by executable. They are already part of
+    /// `Sound::System`.
+    pub apps: Vec<String>,
     pub microphone: Option<Microphone>,
     /// 1.0 leaves the microphone as it is.
     pub microphone_volume: f32,
+    /// Take the background noise out of the microphone.
+    pub denoise: bool,
+    /// Keep each source on its own track too, before the one with everything.
+    pub separate_tracks: bool,
     pub max_duration: Option<Duration>,
 }
 
@@ -115,18 +122,24 @@ pub fn record(
         fps: settings.fps,
         bitrate: settings.bitrate,
     };
-    let (sound, microphone) = (settings.sound, settings.microphone.as_ref());
-    let microphone = microphone.map(|m| (m, settings.microphone_volume));
-    let with_audio = sound != Sound::Off || microphone.is_some();
-    let writer = Writer::create(&gpu, &settings.output, &format, with_audio)?;
+    let inputs = Inputs::new(
+        target.pid,
+        settings.sound,
+        &settings.apps,
+        settings.microphone.as_ref(),
+        settings.microphone_volume,
+    )
+    .denoise(settings.denoise)
+    .separate(settings.separate_tracks);
+    let tracks = inputs.tracks();
+    let writer = Writer::create(&gpu, &settings.output, &format, &tracks)?;
 
     let start = clock::now();
     started();
     let audio_stop = AtomicBool::new(false);
     let (video, audio) = thread::scope(|scope| {
-        let audio = with_audio.then(|| {
-            scope.spawn(|| audio::run(&writer, target.pid, sound, microphone, start, &audio_stop))
-        });
+        let audio = (!tracks.is_empty())
+            .then(|| scope.spawn(|| audio::run(&writer, &inputs, start, &audio_stop)));
         let video = video_loop(
             &gpu,
             &mut capture,

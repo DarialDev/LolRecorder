@@ -2,10 +2,16 @@
 //! LolRecorder: records League of Legends games and plays them back.
 
 mod changelog;
+mod client;
+mod clips;
 mod config;
 mod events;
+mod files;
+mod game;
 mod gfx;
+mod hotkeys;
 mod http;
+mod icons;
 mod library;
 mod player;
 mod recorder;
@@ -31,6 +37,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
@@ -364,7 +371,7 @@ unsafe extern "system" fn window_proc(
                     }
                     if wparam.0 == MOVE_TIMER {
                         _ = step(app);
-                    } else if app.recording() || app.fullscreen {
+                    } else if app.recording() || app.fullscreen || app.talking() {
                         app.dirty = true;
                     }
                 });
@@ -403,6 +410,15 @@ unsafe extern "system" fn window_proc(
                 }
                 return LRESULT(0);
             }
+            WM_RBUTTONDOWN => {
+                with_app(|app| {
+                    let scale = app.gfx.scale;
+                    let at = point(lparam);
+                    app.mouse_move((at.x as f32 / scale, at.y as f32 / scale));
+                    app.right_down()
+                });
+                return LRESULT(0);
+            }
             WM_MOUSELEAVE | WM_NCMOUSEMOVE => {
                 with_app(|app| app.mouse_move((-1.0, -1.0)));
             }
@@ -411,22 +427,49 @@ unsafe extern "system" fn window_proc(
                 with_app(|app| app.wheel(notches));
                 return LRESULT(0);
             }
+            WM_CHAR => {
+                let letter = char::from_u32(wparam.0 as u32);
+                if let Some(letter) = letter {
+                    with_app(|app| app.typed(letter));
+                }
+                return LRESULT(0);
+            }
             WM_KEYDOWN => {
+                let control = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let typing = with_app(|app| app.typing()).unwrap_or(false);
                 let key = match VIRTUAL_KEY(wparam.0 as u16) {
+                    VK_F if control => Key::Search,
+                    VK_ESCAPE => Key::Escape,
+                    VK_RETURN => Key::Enter,
+                    VK_UP => Key::Up,
+                    VK_DOWN => Key::Down,
+                    // The rest arrives as text.
+                    _ if typing => return DefWindowProcW(hwnd, msg, wparam, lparam),
                     VK_SPACE | VK_K => Key::Space,
                     VK_LEFT => Key::Left,
                     VK_RIGHT => Key::Right,
-                    VK_UP => Key::Up,
-                    VK_DOWN => Key::Down,
                     VK_F | VK_F11 => Key::Full,
-                    VK_ESCAPE => Key::Escape,
                     VK_M => Key::Mute,
                     VK_J => Key::Previous,
                     VK_L => Key::Next,
+                    VK_C => Key::Cut,
+                    VK_I => Key::In,
+                    VK_O => Key::Out,
+                    VK_OEM_COMMA => Key::FrameBack,
+                    VK_OEM_PERIOD => Key::FrameForward,
+                    VK_DELETE => Key::Delete,
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 };
                 if let Some(command) = with_app(|app| app.key(key)).flatten() {
                     execute(hwnd, command);
+                }
+                return LRESULT(0);
+            }
+            WM_HOTKEY => {
+                let key = hotkeys::from_id(wparam.0);
+                if key.is_some_and(|k| with_app(|app| app.hotkey(k)).unwrap_or(false)) {
+                    // The only sign, as the window is behind the game.
+                    _ = MessageBeep(MB_OK);
                 }
                 return LRESULT(0);
             }
@@ -535,12 +578,10 @@ unsafe fn execute(hwnd: HWND, command: Command) {
                     Hwnd(hwnd).post(WM_LEAVE);
                 }
             }
-            Command::Reveal => {
-                if let Some(path) = with_app(|app| app.selected_path()).flatten() {
-                    _ = std::process::Command::new("explorer.exe")
-                        .raw_arg(format!("/select,\"{}\"", path.display()))
-                        .spawn();
-                }
+            Command::Reveal(path) => {
+                _ = std::process::Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{}\"", path.display()))
+                    .spawn();
             }
         }
     }

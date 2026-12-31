@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt64WithDefault;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{BSTR, Interface, implement};
@@ -205,6 +206,35 @@ impl Player {
         let time = time.clamp(0.0, (self.duration() - 0.05).max(0.0));
         self.waiting = true;
         unsafe { _ = self.engine.SetCurrentTimeEx(time, mode) };
+    }
+
+    /// Pauses one frame later or earlier.
+    pub fn step(&mut self, forward: bool) {
+        if self.playing() {
+            self.toggle();
+        }
+        if forward {
+            self.waiting = true;
+            unsafe { _ = self.engine.FrameStep(true) };
+        } else {
+            // The engine steps back several at once, but seeking lands on the
+            // closest frame.
+            let now = self.last_frame as f64 / 1e7;
+            self.seek(now - self.frame_length(), true);
+        }
+    }
+
+    /// In seconds.
+    fn frame_length(&self) -> f64 {
+        let rate = |stream| unsafe {
+            let rate = self.engine.GetStreamAttribute(stream, &MF_MT_FRAME_RATE);
+            rate.map_or(0, |r| PropVariantToUInt64WithDefault(&r, 0))
+        };
+        let streams = unsafe { self.engine.GetNumberOfStreams() }.unwrap_or(0);
+        let rate = (0..streams).map(rate).find(|r| *r != 0);
+        // Frames in the upper half, for as many seconds as the lower.
+        let rate = rate.map_or(60.0, |r| (r >> 32) as f64 / (r as u32).max(1) as f64);
+        1.0 / rate.clamp(10.0, 500.0)
     }
 
     pub fn volume(&self) -> f32 {

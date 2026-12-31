@@ -1,25 +1,40 @@
 //! The settings screen, shown in place of the player.
 
-use lolrec_engine::{CEILING, Device, Meter, Microphone, microphones};
+use lolrec_engine::{CEILING, Device, Meter, Microphone, Sound, microphones, playing};
 
 use super::{Action, App, BLUE, DT, Drag, HEADER, INK, RED, icon};
-use crate::config::{Config, FPS, HEIGHTS, MAX_VOLUME, MBPS, SOUNDS, SPACE};
+use crate::client::QUEUES;
+use crate::config::{
+    CLIP_SECONDS, Config, DAYS, FPS, HEIGHTS, KEEPS, KEYS, Keep, MAX_APPS, MAX_VOLUME, MBPS, PLAYS,
+    Play, SOUNDS, SPACE,
+};
 use crate::gfx::{Align, Color, Font, Rect};
+use crate::recorder;
 use crate::storage::{self, GB};
 
 const DARK: Color = Color(0.07, 0.07, 0.09, 1.0);
 const ROW: f32 = 40.0;
 
-const TABS: [&str; 5] = ["General", "Video", "Audio", "Espacio", "Actualizaciones"];
+const TABS: [&str; 6] = [
+    "General",
+    "Video",
+    "Audio",
+    "Clips",
+    "Espacio",
+    "Actualizaciones",
+];
 const VIDEO: usize = 1;
 const AUDIO: usize = 2;
-const SPACE_TAB: usize = 3;
-const UPDATES: usize = 4;
+const CLIPS: usize = 3;
+const SPACE_TAB: usize = 4;
+const UPDATES: usize = 5;
 
 /// State of the screen while it is open.
 pub struct Settings {
     microphones: Vec<Device>,
     default_microphone: Option<Device>,
+    /// Programs that are using the speakers, by executable.
+    programs: Vec<String>,
     /// Runs while a microphone is chosen, along with that choice's id.
     meter: Option<(String, Meter)>,
     /// Shown level, which falls gently.
@@ -34,6 +49,11 @@ impl Settings {
         Self {
             microphones,
             default_microphone,
+            programs: playing()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| *p != recorder::game())
+                .collect(),
             meter: None,
             level: 0.0,
             scroll: 0.0,
@@ -72,6 +92,14 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         part(a.2, b.2),
         part(a.3, b.3),
     )
+}
+
+/// Adds something to a list or takes it out.
+fn toggle<T: PartialEq>(all: &mut Vec<T>, one: T) {
+    match all.iter().position(|a| *a == one) {
+        Some(at) => _ = all.remove(at),
+        None => all.push(one),
+    }
 }
 
 impl App {
@@ -131,6 +159,7 @@ impl App {
         y = match self.tab {
             VIDEO => self.draw_video_settings(x, y, w, actions),
             AUDIO => self.draw_audio_settings(x, y, w, actions),
+            CLIPS => self.draw_clip_settings(x, y, w, actions),
             SPACE_TAB => self.draw_space_settings(x, y, w, actions),
             UPDATES => self.draw_update_settings(x, y, w, actions),
             _ => self.draw_general_settings(x, y, w, actions),
@@ -184,6 +213,62 @@ impl App {
         actions: &mut Vec<Action>,
     ) -> f32 {
         let config = self.config.clone();
+        let about = match config.keep {
+            Keep::Game => "Los clips los haces tú.",
+            Keep::Both => "Además de la partida, un clip de cada jugada.",
+            Keep::Clips => "Al terminar se borra la partida y quedan sus jugadas.",
+        };
+        y = self.heading(x, y, w, "Qué se guarda", about);
+        let r = Rect::new(x, y, w, 38.0);
+        let current = KEEPS.iter().position(|k| k.0 == config.keep);
+        let names = ["Partida completa", "Partida y clips", "Solo clips"];
+        if let Some(i) = self.segments(430, r, &names, current.unwrap_or(0)) {
+            self.change(actions, &|c| c.keep = KEEPS[i].0);
+        }
+        y += 66.0;
+        if config.keep != Keep::Game {
+            let about = match config.plays.is_empty() {
+                true => "Solo se guardan los momentos que marques.",
+                false => "También se guardan los momentos que marques.",
+            };
+            y = self.heading(x, y, w, "Jugadas para los clips", about);
+            let names = PLAYS.map(|p| (p.2, config.plays.contains(&p.0)));
+            let (bottom, clicked) = self.chips(440, x, y, w, &names);
+            if let Some(i) = clicked {
+                self.change(actions, &|c| toggle(&mut c.plays, PLAYS[i].0));
+            }
+            y = bottom + 28.0;
+            if config.plays.contains(&Play::Kills) {
+                y = self.heading(
+                    x,
+                    y,
+                    w,
+                    "Asesinatos seguidos",
+                    "Desde cuántos se guarda un clip.",
+                );
+                let r = Rect::new(x, y, w, 38.0);
+                let names = ["Uno", "Doble", "Triple", "Cuádruple", "Penta"];
+                if let Some(i) = self.segments(434, r, &names, config.min_kills as usize - 1) {
+                    self.change(actions, &|c| c.min_kills = i as u32 + 1);
+                }
+                y += 66.0;
+            }
+        }
+
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Partidas que se graban solas",
+            "Las demás se pueden grabar con el botón Grabar.",
+        );
+        let names = QUEUES.map(|q| (q.2, !config.skipped.contains(&q.0)));
+        let (bottom, clicked) = self.chips(450, x, y, w, &names);
+        if let Some(i) = clicked {
+            self.change(actions, &|c| toggle(&mut c.skipped, QUEUES[i].0));
+        }
+        y = bottom + 28.0;
+
         y = self.heading(
             x,
             y,
@@ -251,6 +336,19 @@ impl App {
         }
         y += 66.0;
 
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Formato",
+            "H.264 ocupa más, pero se abre en cualquier programa.",
+        );
+        let r = Rect::new(x, y, w, 38.0);
+        if let Some(i) = self.segments(460, r, &["HEVC", "H.264"], config.h264 as usize) {
+            self.change(actions, &|c| c.h264 = i == 1);
+        }
+        y += 66.0;
+
         let about = match config.mbps {
             None => "Calidad constante. El tamaño del archivo varía.".to_owned(),
             Some(mbps) => {
@@ -295,13 +393,14 @@ impl App {
         };
         let default_name = settings.default_microphone.as_ref().map(|d| d.name.clone());
         let mut devices = settings.microphones.clone();
+        let mut programs = settings.programs.clone();
         let level = settings.listen(config.microphone.as_ref(), self.anims[&DT]);
         y = self.heading(
             x,
             y,
             w,
             "Sonido",
-            "Todo Windows incluye Discord y la música.",
+            "Todo Windows incluye las llamadas y la música.",
         );
         let current = SOUNDS.iter().position(|s| *s == config.sound);
         let names = ["Solo el juego", "Todo Windows", "Sin sonido"];
@@ -311,13 +410,37 @@ impl App {
         }
         y += 66.0;
 
-        y = self.heading(
-            x,
-            y,
-            w,
-            "Micrófono",
-            "Se graba en la misma pista que el sonido.",
-        );
+        // The chosen ones stay even when they are closed.
+        for app in &config.apps {
+            if !programs.iter().any(|p| p.eq_ignore_ascii_case(app)) {
+                programs.push(app.clone());
+            }
+        }
+        if config.sound != Sound::System {
+            let about = match programs.is_empty() {
+                true => "Para elegir uno, déjalo abierto con sonido y vuelve a Ajustes.".to_owned(),
+                false => format!("Se graban junto con el juego. Hasta {MAX_APPS}."),
+            };
+            y = self.heading(x, y, w, "Otros programas con sonido", &about);
+            let chosen = |p: &String| config.apps.contains(p);
+            let names: Vec<(&str, bool)> = programs
+                .iter()
+                .map(|p| (p.trim_end_matches(".exe"), chosen(p)))
+                .collect();
+            let (bottom, clicked) = self.chips(480, x, y, w, &names);
+            if let Some(i) = clicked {
+                let app = &programs[i];
+                if chosen(app) || config.apps.len() < MAX_APPS {
+                    self.change(actions, &|c| toggle(&mut c.apps, app.clone()));
+                }
+            }
+            y = match programs.is_empty() {
+                true => y + 6.0,
+                false => bottom + 28.0,
+            };
+        }
+
+        y = self.heading(x, y, w, "Micrófono", "Tu voz, junto con el sonido.");
         // An unplugged choice stays visible, so it is clear what is selected.
         if let Some(chosen) = &config.microphone
             && !chosen.id.is_empty()
@@ -367,9 +490,91 @@ impl App {
             if moved && value != volume {
                 self.change(actions, &|c| c.microphone_volume = value);
             }
-            y += 56.0;
+            y += 80.0;
+            y = self.heading(
+                x,
+                y,
+                w,
+                "Reducir ruido del micrófono",
+                "Quita el ventilador, el teclado y otros ruidos de fondo.",
+            );
+            let r = Rect::new(x, y, w, 38.0);
+            if let Some(i) = self.segments(465, r, &["Sí", "No"], !config.denoise as usize) {
+                self.change(actions, &|c| c.denoise = i == 0);
+            }
+            y += 38.0;
         }
         y += 28.0;
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Pistas de audio",
+            "Separadas sirven para editar el video en otro programa.",
+        );
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Una sola", "Una por cada sonido"];
+        if let Some(i) = self.segments(470, r, &names, config.separate_tracks as usize) {
+            self.change(actions, &|c| c.separate_tracks = i == 1);
+        }
+        y += 38.0;
+        y += 28.0;
+        y
+    }
+
+    fn draw_clip_settings(&mut self, x: f32, mut y: f32, w: f32, actions: &mut Vec<Action>) -> f32 {
+        let config = self.config.clone();
+        let rows = [
+            (
+                "Marcar un momento",
+                "Durante la partida, deja un marcador en la línea de tiempo.",
+                config.mark_key,
+            ),
+            (
+                "Guardar un clip",
+                "Guarda lo que acaba de pasar. Aparece al terminar la partida.",
+                config.clip_key,
+            ),
+        ];
+        let mut names: Vec<String> = KEYS.map(|k| format!("F{k}")).collect();
+        names.push("Ninguna".into());
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for (n, (title, about, key)) in rows.into_iter().enumerate() {
+            let about = match key {
+                Some(key) if self.busy_keys[n] => {
+                    format!("Otro programa ya usa F{key}. Elige otra tecla.")
+                }
+                _ => about.to_owned(),
+            };
+            y = self.heading(x, y, w, title, &about);
+            let r = Rect::new(x, y, w, 38.0);
+            let current = key.map_or(names.len() - 1, |k| (k - KEYS.start()) as usize);
+            if let Some(i) = self.segments(400 + 10 * n as u32, r, &names, current) {
+                let new = KEYS.clone().nth(i);
+                self.change(actions, &|c| {
+                    let (this, other) = match n {
+                        0 => (&mut c.mark_key, &mut c.clip_key),
+                        _ => (&mut c.clip_key, &mut c.mark_key),
+                    };
+                    // One key cannot do both: they trade places.
+                    if new.is_some() && *other == new {
+                        *other = *this;
+                    }
+                    *this = new;
+                });
+            }
+            y += 66.0;
+        }
+        if config.clip_key.is_some() {
+            y = self.heading(x, y, w, "Duración del clip", "");
+            let current = CLIP_SECONDS.iter().position(|s| *s == config.clip_seconds);
+            let names = ["15 s", "30 s", "1 min", "2 min"];
+            let r = Rect::new(x, y, w, 38.0);
+            if let Some(i) = self.segments(420, r, &names, current.unwrap_or(1)) {
+                self.change(actions, &|c| c.clip_seconds = CLIP_SECONDS[i]);
+            }
+            y += 66.0;
+        }
         y
     }
 
@@ -403,6 +608,20 @@ impl App {
             y += 42.0;
         }
         y += 28.0;
+        y = self.heading(
+            x,
+            y,
+            w,
+            "Borrar las partidas viejas",
+            "Se borran al terminar una partida. Las favoritas y los clips se quedan.",
+        );
+        let r = Rect::new(x, y, w, 38.0);
+        let names = ["Nunca", "A los 7 días", "A los 14 días", "A los 30 días"];
+        let current = DAYS.iter().position(|d| *d == config.max_days);
+        if let Some(i) = self.segments(500, r, &names, current.unwrap_or(0)) {
+            self.change(actions, &|c| c.max_days = DAYS[i]);
+        }
+        y += 66.0;
         y
     }
 
@@ -440,7 +659,7 @@ impl App {
             return used;
         };
         // The next game takes up space too, so more may have to go.
-        let next = match storage::excess(&self.saved, limit as u64 * GB) {
+        let next = match storage::excess(&self.saved, limit as u64 * GB).len() {
             0 => "Al llegar al límite se borran las partidas más viejas.".to_owned(),
             1 => "Con la próxima partida se borra al menos la más vieja.".to_owned(),
             n => format!("Con la próxima partida se borran al menos las {n} más viejas."),
@@ -464,8 +683,45 @@ impl App {
         y + 50.0
     }
 
+    /// Any number of choices, over as many lines as they need. Returns where
+    /// they end and the one just clicked.
+    fn chips(
+        &mut self,
+        id: u32,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        names: &[(&str, bool)],
+    ) -> (f32, Option<usize>) {
+        let (mut at, mut clicked) = (x, None);
+        for (i, (name, on)) in names.iter().enumerate() {
+            let width = self.gfx.text_width(name, Font::Body) + 30.0;
+            if at > x && at + width > x + w {
+                (at, y) = (x, y + 42.0);
+            }
+            let r = Rect::new(at, y, width, 34.0);
+            let hot = self.hot(r);
+            let t = self.ease(id + i as u32, *on as u32 as f32, 16.0);
+            let back = 0.09 + 0.05 * hot as u32 as f32;
+            self.gfx.round(r, 17.0, INK.alpha(back + (0.94 - back) * t));
+            let color = mix(INK.alpha(0.75), DARK, t);
+            self.gfx.text(name, r, Font::Body, Align::Center, color);
+            if hot && self.pressed {
+                clicked = Some(i);
+            }
+            at += width + 8.0;
+        }
+        (y + 34.0, clicked)
+    }
+
     /// One choice out of a few. Returns the one just clicked.
-    fn segments(&mut self, id: u32, r: Rect, names: &[&str], current: usize) -> Option<usize> {
+    pub(super) fn segments(
+        &mut self,
+        id: u32,
+        r: Rect,
+        names: &[&str],
+        current: usize,
+    ) -> Option<usize> {
         let cell = r.w / names.len() as f32;
         let at = self.ease(id, current as f32, 18.0);
         self.gfx.round(r, 11.0, INK.alpha(0.09));

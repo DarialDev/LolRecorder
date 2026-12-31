@@ -44,7 +44,8 @@ const EMPTY_PACKET: usize = 200;
 
 enum Packet {
     Video(Encoded),
-    Audio(Vec<u8>),
+    /// Counting from the first track of sound.
+    Audio(usize, Vec<u8>),
 }
 
 struct Allocator(IMFVideoSampleAllocatorEx);
@@ -55,20 +56,21 @@ unsafe impl Sync for Allocator {}
 pub struct Writer {
     allocator: Allocator,
     frames: Sender<RawFrame>,
-    audio: Option<Mutex<AacEncoder>>,
+    audio: Vec<Mutex<AacEncoder>>,
     packets: Sender<Packet>,
     encoder_thread: JoinHandle<Result<()>>,
     mux_thread: JoinHandle<Result<EncodeStats>>,
 }
 
 impl Writer {
-    pub fn create(gpu: &Gpu, path: &Path, format: &VideoFormat, with_audio: bool) -> Result<Self> {
+    pub fn create(gpu: &Gpu, path: &Path, format: &VideoFormat, audio: &[String]) -> Result<Self> {
+        let names = audio.to_vec();
         let encoder = VideoEncoder::new(gpu, format)?;
         let allocator = Allocator(create_allocator(gpu, format)?);
-        let audio = with_audio
-            .then(AacEncoder::new)
-            .transpose()?
-            .map(Mutex::new);
+        let audio = names
+            .iter()
+            .map(|_| Ok(Mutex::new(AacEncoder::new()?)))
+            .collect::<Result<_>>()?;
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
 
         let (frames, frame_queue) = channel();
@@ -87,7 +89,7 @@ impl Writer {
         let format = format.clone();
         let mux_thread = std::thread::Builder::new()
             .name("muxer".into())
-            .spawn(move || mux(file, &format, with_audio, packet_queue))?;
+            .spawn(move || mux(file, &format, &names, packet_queue))?;
         Ok(Self {
             allocator,
             frames,
@@ -129,14 +131,14 @@ impl Writer {
         }
     }
 
-    /// Appends PCM; successive calls must be contiguous in time.
-    pub fn write_audio(&self, pcm: &[u8]) -> Result<()> {
-        let Some(audio) = &self.audio else {
+    /// Appends PCM to a track; successive calls must be contiguous in time.
+    pub fn write_audio(&self, track: usize, pcm: &[u8]) -> Result<()> {
+        let Some(audio) = self.audio.get(track) else {
             return Ok(());
         };
         for packet in audio.lock().unwrap().encode(pcm)? {
             self.packets
-                .send(Packet::Audio(packet))
+                .send(Packet::Audio(track, packet))
                 .map_err(|_| anyhow!("the file was closed"))?;
         }
         Ok(())
@@ -146,9 +148,9 @@ impl Writer {
     pub fn finish(self) -> Result<EncodeStats> {
         drop(self.frames);
         let encoded = join(self.encoder_thread, "encoder");
-        if let Some(audio) = self.audio {
+        for (track, audio) in self.audio.into_iter().enumerate() {
             for packet in audio.into_inner().unwrap().finish()? {
-                _ = self.packets.send(Packet::Audio(packet));
+                _ = self.packets.send(Packet::Audio(track, packet));
             }
         }
         drop(self.packets);
@@ -191,37 +193,38 @@ fn create_allocator(gpu: &Gpu, format: &VideoFormat) -> Result<IMFVideoSampleAll
 fn mux(
     file: File,
     f: &VideoFormat,
-    with_audio: bool,
+    audio: &[String],
     packets: Receiver<Packet>,
 ) -> Result<EncodeStats> {
     let mut stats = EncodeStats::default();
     const VIDEO: usize = 0;
-    const AUDIO: usize = 1;
+    const FIRST_AUDIO: usize = 1;
     let mut file = Some(file);
     let mut muxer: Option<Muxer<File>> = None;
     let mut early_audio = Vec::new();
-    let mut audio_time = 0;
-    let mut push_audio = |muxer: &mut Muxer<File>, data| {
-        muxer.push(AUDIO, audio_time, aac::PACKET_FRAMES, true, data);
-        audio_time += aac::PACKET_FRAMES as u64;
+    let mut audio_times = vec![0; audio.len()];
+    let mut push_audio = |muxer: &mut Muxer<File>, track: usize, data| {
+        let time = &mut audio_times[track];
+        muxer.push(FIRST_AUDIO + track, *time, aac::PACKET_FRAMES, true, data);
+        *time += aac::PACKET_FRAMES as u64;
     };
 
     for packet in packets {
         match (packet, &mut muxer) {
-            (Packet::Audio(data), Some(muxer)) => push_audio(muxer, data),
-            (Packet::Audio(data), None) => early_audio.push(data),
+            (Packet::Audio(track, data), Some(muxer)) => push_audio(muxer, track, data),
+            (Packet::Audio(track, data), None) => early_audio.push((track, data)),
             (Packet::Video(packet), slot) => {
                 let muxer = match slot {
                     Some(muxer) => muxer,
                     None => {
                         // The first packet carries the decoder configuration.
                         let config = nal::decoder_config(f.codec, &packet.data)?;
-                        let tracks = tracks(f, config, with_audio);
+                        let tracks = tracks(f, config, audio);
                         let file = file.take().context("file already in use")?;
                         let muxer = slot.insert(Muxer::new(file, tracks)?);
                         early_audio
                             .drain(..)
-                            .for_each(|data| push_audio(muxer, data));
+                            .for_each(|(track, data)| push_audio(muxer, track, data));
                         muxer
                     }
                 };
@@ -244,7 +247,7 @@ fn mux(
     Ok(stats)
 }
 
-fn tracks(f: &VideoFormat, config: Vec<u8>, with_audio: bool) -> Vec<Track> {
+fn tracks(f: &VideoFormat, config: Vec<u8>, audio: &[String]) -> Vec<Track> {
     let video = Media::Video {
         codec: f.codec,
         width: f.width,
@@ -253,11 +256,13 @@ fn tracks(f: &VideoFormat, config: Vec<u8>, with_audio: bool) -> Vec<Track> {
     };
     let mut tracks = vec![Track {
         media: video,
+        name: "Video".into(),
         timescale: VIDEO_TIMESCALE,
         priming: 0,
     }];
-    if with_audio {
+    for name in audio {
         tracks.push(Track {
+            name: name.clone(),
             media: Media::Audio {
                 sample_rate: aac::SAMPLE_RATE,
                 channels: aac::CHANNELS as u16,
@@ -368,7 +373,7 @@ mod tests {
         let converter = Converter::new(&gpu, size, crop, (width, height), fps).unwrap();
         let name = std::env::var("LOLREC_TEST_NAME").unwrap_or_else(|_| format!("{codec:?}"));
         let path = std::env::temp_dir().join(format!("lolrec-motion-{name}.mp4"));
-        let writer = Writer::create(&gpu, &path, &format, false).unwrap();
+        let writer = Writer::create(&gpu, &path, &format, &[]).unwrap();
         // Optional real footage: LOLREC_TEST_VIDEO=file, LOLREC_TEST_AT=seconds.
         let mut footage = std::env::var("LOLREC_TEST_VIDEO").ok().map(|file| {
             let at = std::env::var("LOLREC_TEST_AT").unwrap_or_else(|_| "0".into());

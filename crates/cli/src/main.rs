@@ -34,6 +34,15 @@ struct Args {
     /// Also record the default microphone.
     #[arg(long)]
     microphone: bool,
+    /// Also record what another program plays, such as Discord.exe.
+    #[arg(long)]
+    app: Vec<String>,
+    /// Take the background noise out of the microphone.
+    #[arg(long)]
+    denoise: bool,
+    /// Keep each source on its own track too.
+    #[arg(long)]
+    separate: bool,
     /// Wait for the game to start.
     #[arg(long)]
     wait: bool,
@@ -99,6 +108,9 @@ fn main() -> Result<()> {
         },
         microphone: args.microphone.then_some(Microphone::Default),
         microphone_volume: 1.0,
+        apps: args.app,
+        denoise: args.denoise,
+        separate_tracks: args.separate,
         max_duration: args.seconds.map(Duration::try_from_secs_f64).transpose()?,
     };
     eprintln!(
